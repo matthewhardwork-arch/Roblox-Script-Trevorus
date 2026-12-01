@@ -1,5 +1,5 @@
 -- =========================================================================
--- Hunting Together Hub (v10.31)
+-- Hunting Together Hub (v10.32)
 -- เกม: 🎃 [HALLOWEEN] Hunting Together (Beta Test) · place 117483759937632
 -- Modules: Character Stats Style GUI · Ground-Truth Farm Automation · Settings
 --
@@ -11,7 +11,7 @@
 --         .workbuddy-ai/memory/Hunting Together_CHANGELOG.md
 -- =========================================================================
 
-local VERSION = "10.31"
+local VERSION = "10.32"
 local HUB_KEY = "HuntingTogetherHub"
 local GUI_NAME = "HuntingTogetherHubGui"
 local CFG_FILE = "HuntingTogether_Config.json"
@@ -955,7 +955,13 @@ do
 				return { action = "wait", status = "สถานะ: ขอ Replay แล้ว รอสมาชิกกด Accept 🔁" }
 			end
 
-			if not hasAccess then
+			local probingUnknownNoKey = (not hasAccess)
+				and isNoKey
+				and (ctx.allowUnknownNoKeyProbe == true)
+				and ((ac.replayStarts or 0) == 0)
+				and (type(replayState) ~= "table")
+
+			if (not hasAccess) and ((ctx.waitUnknownQuota == true) or (not probingUnknownNoKey)) then
 				if (ac.buyConfirmedAt ~= nil) and ((now - ac.buyConfirmedAt) < 2.0) then
 					return { action = "wait", status = "สถานะ: ซื้อกุญแจสำเร็จ กำลังอัปเดตสิทธิ์ในกระเป๋า... 🔑" }
 				end
@@ -1147,6 +1153,165 @@ do
 		if not (endsAt and limit) then return false end
 		local firstDelay = tonumber(def.FirstWaveDelay) or (type(def.GoldRun) == "table" and tonumber(def.GoldRun.FirstDelay)) or 10
 		return workspace:GetServerTimeNow() >= (endsAt - limit) + firstDelay + 1
+	end
+
+	-- ===== Shared Post-Clear / Replay Helpers (Crypt & Gold ใช้ร่วมกัน) =====
+	HUB.REPLAY_MIN_REMAINING = 4.5
+
+	function HUB.FireDungeonAction(action, ...)
+		local remotesFolder = ReplicatedStorage:FindFirstChild("Remotes")
+		local da = remotesFolder and remotesFolder:FindFirstChild("DungeonAction")
+		if not (da and da:IsA("RemoteEvent")) then return false end
+		local ok = pcall(da.FireServer, da, action, ...)
+		return ok
+	end
+
+	function HUB.GetReplayRemaining()
+		local returnAt = tonumber(workspace:GetAttribute("DungeonReturnAt"))
+		if not returnAt then return 0 end
+		return returnAt - workspace:GetServerTimeNow()
+	end
+
+	function HUB.IsReplayLeader()
+		return workspace:GetAttribute("DungeonReplayLeader") == LocalPlayer.UserId
+	end
+
+	function HUB.IsClearSummaryOpen()
+		local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		local clr = pg and pg:FindFirstChild("LumiDungeonClear")
+		return clr ~= nil and clr.Enabled == true
+	end
+
+	-- ป๊อปอัป "X wants to replay!" (LumiDungeonReplay.Enabled + ReplayPop.Visible)
+	function HUB.GetReplayPopup()
+		local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		local gui = pg and pg:FindFirstChild("LumiDungeonReplay")
+		if not (gui and gui.Enabled) then return nil end
+		local pop = gui:FindFirstChild("ReplayPop", true)
+		if pop and pop.Visible then return pop end
+		return nil
+	end
+
+	function HUB.ResetDungeonAfterClearState()
+		if HUB.AfterClear ~= nil then
+			HUB.LastReplayState = nil
+			HUB.LastDungeonSummary = nil
+			HUB.LastDungeonReward = nil
+		end
+		HUB.AfterClear = nil
+		HUB.DungeonClearHold = false
+	end
+
+	function HUB.EnsureAfterClearState()
+		local ac = HUB.AfterClear
+		if not ac then
+			ac = {
+				leaveFired = false,
+				lastLeaveAttempt = 0,
+				replayStarts = 0,
+				lastReplayStart = 0,
+				lastReplayVote = 0,
+				lastKeyBuyAttempt = 0,
+				lastChestTrigger = 0,
+				chestDoneAt = nil,
+				petFinishedAt = nil,
+				startedAt = os.clock(),
+				navCancelled = false,
+				buyInFlight = nil,
+				buyConfirmedAt = nil,
+				triedBuyMethods = {},
+				leaderBuyBlocked = false,
+				memberBuyBlocked = false,
+				popOpenedAt = nil,
+			}
+			HUB.AfterClear = ac
+		end
+		return ac
+	end
+
+	function HUB.ExecuteAfterClearAction(dungeonId, opts)
+		opts = opts or {}
+		local ac = HUB.EnsureAfterClearState()
+		local afterClear = HUB.Config.dungeonAfterClear or "wait"
+		local remaining = opts.remaining
+		if remaining == nil then
+			remaining = HUB.GetReplayRemaining()
+		end
+		local minRem = opts.minRemaining or HUB.REPLAY_MIN_REMAINING
+
+		if afterClear == "replay" then
+			local pop = opts.pop or HUB.GetReplayPopup()
+			local buyBtn = pop and pop:FindFirstChild("ReplayBuyKey", true)
+			local acceptBtn = pop and pop:FindFirstChild("ReplayAccept", true)
+			local replayState = (type(HUB.LastReplayState) == "table") and HUB.LastReplayState.data or nil
+			local hasAccessNow, accessReason = HUB.HasDungeonAccess(dungeonId)
+			local waitUnknownQuota = ((accessReason == "need_key_unknown") or (accessReason == "unknown_nokey"))
+				and (not HUB.IsClearSummaryOpen()) and ((os.clock() - ac.startedAt) < 1.5)
+			local decision = HUB.EvaluateReplayAction({
+				isLeader = HUB.IsReplayLeader(),
+				soloRun = #Players:GetPlayers() <= 1,
+				popOpen = (pop ~= nil),
+				clearGuiEnabled = HUB.IsClearSummaryOpen(),
+				hasAccess = hasAccessNow,
+				waitUnknownQuota = waitUnknownQuota,
+				allowUnknownNoKeyProbe = (accessReason == "unknown_nokey"),
+				noKeyDungeon = HUB.IsNoKeyDungeon(dungeonId),
+				autoBuyKey = (HUB.Config.dungeonAutoBuyKey ~= false),
+				silver = tonumber(LocalPlayer:GetAttribute("Silver")) or 0,
+				keyCount = HUB.GetDungeonKeyCount(),
+				keyPrice = HUB.GetDungeonKeyPrice(),
+				remaining = remaining,
+				minRemaining = minRem,
+				timeSincePetDone = os.clock() - (ac.petFinishedAt or ac.chestDoneAt or ac.startedAt),
+				replayState = replayState,
+				buyBtnVisible = (buyBtn ~= nil and buyBtn.Visible == true),
+				buyBtnCanBuy = (buyBtn ~= nil and buyBtn:GetAttribute("CanBuy") == true),
+				acceptVoted = (acceptBtn ~= nil and acceptBtn:GetAttribute("Voted") == true) or (type(replayState) == "table" and replayState.Vote == true),
+				ac = ac,
+				now = os.clock(),
+				preferredMethod = HUB.VerifiedDungeonBuyMethod,
+			})
+
+			if decision.action == "buyKey" then
+				local nowClock = os.clock()
+				ac.lastKeyBuyAttempt = nowClock
+				local snapKeys = HUB.GetDungeonKeyCount()
+				local snapSilver = tonumber(LocalPlayer:GetAttribute("Silver")) or 0
+				if HUB.FireDungeonAction(decision.remoteArg) then
+					ac.buyInFlight = {
+						beforeKeys = snapKeys,
+						beforeSilver = snapSilver,
+						keyPrice = decision.keyPrice or HUB.GetDungeonKeyPrice(),
+						sentAt = nowClock,
+						method = decision.method,
+					}
+				end
+			elseif decision.action == "replayStart" then
+				if HUB.FireDungeonAction("replayStart") then
+					ac.lastReplayStart = os.clock()
+					ac.replayStarts = (ac.replayStarts or 0) + 1
+					HUB.Stats.replayRequests = (HUB.Stats.replayRequests or 0) + 1
+				end
+			elseif decision.action == "replayStartForBuy" then
+				ac.triedBuyMethods[decision.method] = true
+				if HUB.FireDungeonAction("replayStart") then
+					ac.lastReplayStart = os.clock()
+				end
+			elseif decision.action == "replayVote" then
+				ac.lastReplayVote = os.clock()
+				HUB.FireDungeonAction("replayVote", true)
+			end
+			return decision.status
+		elseif afterClear == "leave" then
+			local nowClock = os.clock()
+			if (not ac.leaveFired) or (nowClock - (ac.lastLeaveAttempt or 0) >= 3.0) then
+				ac.lastLeaveAttempt = nowClock
+				ac.leaveFired = HUB.FireDungeonAction("leave") and true or false
+			end
+			return ac.leaveFired and "สถานะ: กำลังออกจากดันเจี้ยนตามที่ตั้งไว้ 🚪" or "สถานะ: ส่งคำสั่งออกจากดันเจี้ยน... 🚪"
+		else
+			return opts.waitStatus or "สถานะ: เคลียร์ดันเจี้ยนสำเร็จ! รอดันเจี้ยนส่งตัวกลับเมือง... 🏛️"
+		end
 	end
 end
 
@@ -5420,20 +5585,75 @@ do
 				if HUB.Config.autoSave then saveConfig() end
 			end))
 
+			-- แถวที่ 4 (ใช้ร่วมกันทั้ง Crypt และ Gold): หลังเคลียร์ดันเจี้ยน (After Clear)
+			local lblAfterClear = Instance.new("TextLabel")
+			lblAfterClear.Size = UDim2.new(1, -20, 0, 22)
+			lblAfterClear.Position = UDim2.new(0, 10, 0, 126)
+			lblAfterClear.BackgroundTransparency = 1
+			lblAfterClear.Text = "🔁 หลังเคลียร์ดันเจี้ยน (After Clear):"
+			lblAfterClear.TextColor3 = Color3.fromRGB(255, 220, 100)
+			lblAfterClear.TextSize = 12
+			lblAfterClear.TextXAlignment = Enum.TextXAlignment.Left
+			applyFont(lblAfterClear, true)
+			lblAfterClear.Parent = subPanel
+
+			local afterClearOptions = {
+				{ key = "replay", label = "🔁 Replay" },
+				{ key = "leave", label = "🚪 Leave" },
+				{ key = "wait", label = "⏳ รอออกเอง" },
+			}
+			local afterClearBtns = {}
+			for i, opt in ipairs(afterClearOptions) do
+				local b = Instance.new("TextButton")
+				b.Size = UDim2.new(1 / 3, -8, 0, 26)
+				b.Position = UDim2.new((i - 1) / 3, 4, 0, 150)
+				b.BorderSizePixel = 0
+				applyFont(b, true)
+				b.TextSize = 11
+				b.Parent = subPanel
+				local bCorner = Instance.new("UICorner")
+				bCorner.CornerRadius = UDim.new(0, 6)
+				bCorner.Parent = b
+				local bStroke = Instance.new("UIStroke")
+				bStroke.Thickness = 1.2
+				bStroke.Parent = b
+				afterClearBtns[i] = { btn = b, stroke = bStroke, key = opt.key, label = opt.label }
+			end
+
+			local function refreshAfterClearRadio()
+				local cur = HUB.Config.dungeonAfterClear or "wait"
+				for _, item in ipairs(afterClearBtns) do
+					local on = (item.key == cur)
+					item.btn.BackgroundColor3 = on and THEME.BtnGreen or THEME.BtnOff
+					item.btn.TextColor3 = on and Color3.fromRGB(255, 255, 255) or THEME.TextDark
+					item.btn.Text = (on and "✓ " or "") .. item.label
+					item.stroke.Color = on and THEME.BtnGreenStroke or THEME.BtnOffStroke
+				end
+			end
+			refreshAfterClearRadio()
+
+			for _, item in ipairs(afterClearBtns) do
+				HUB:AddConnection(item.btn.MouseButton1Click:Connect(function()
+					HUB.Config.dungeonAfterClear = item.key
+					refreshAfterClearRadio()
+					if HUB.Config.autoSave then saveConfig() end
+				end))
+			end
+
 			-- =========================================================================
 			-- Dynamic Containers: แยกการตั้งค่ารายดันเจี้ยน
 			-- =========================================================================
 			local cryptContainer = Instance.new("Frame")
 			cryptContainer.Name = "CryptContainer"
-			cryptContainer.Size = UDim2.new(1, 0, 0, 330)
-			cryptContainer.Position = UDim2.new(0, 0, 0, 126)
+			cryptContainer.Size = UDim2.new(1, 0, 0, 276)
+			cryptContainer.Position = UDim2.new(0, 0, 0, 180)
 			cryptContainer.BackgroundTransparency = 1
 			cryptContainer.Parent = subPanel
 
 			local goldContainer = Instance.new("Frame")
 			goldContainer.Name = "GoldContainer"
 			goldContainer.Size = UDim2.new(1, 0, 0, 115)
-			goldContainer.Position = UDim2.new(0, 0, 0, 126)
+			goldContainer.Position = UDim2.new(0, 0, 0, 180)
 			goldContainer.BackgroundTransparency = 1
 			goldContainer.Parent = subPanel
 
@@ -5838,61 +6058,6 @@ do
 				if HUB.Config.autoSave then saveConfig() end
 			end))
 
-			-- Crypt Row 9: หลังเคลียร์ดันเจี้ยน (After Clear)
-			local lblAfterClear = Instance.new("TextLabel")
-			lblAfterClear.Size = UDim2.new(1, -20, 0, 22)
-			lblAfterClear.Position = UDim2.new(0, 10, 0, 266)
-			lblAfterClear.BackgroundTransparency = 1
-			lblAfterClear.Text = "🔁 หลังเคลียร์ดันเจี้ยน (After Clear):"
-			lblAfterClear.TextColor3 = Color3.fromRGB(255, 220, 100)
-			lblAfterClear.TextSize = 12
-			lblAfterClear.TextXAlignment = Enum.TextXAlignment.Left
-			applyFont(lblAfterClear, true)
-			lblAfterClear.Parent = cryptContainer
-
-			local afterClearOptions = {
-				{ key = "replay", label = "🔁 Replay" },
-				{ key = "leave", label = "🚪 Leave" },
-				{ key = "wait", label = "⏳ รอออกเอง" },
-			}
-			local afterClearBtns = {}
-			for i, opt in ipairs(afterClearOptions) do
-				local b = Instance.new("TextButton")
-				b.Size = UDim2.new(1 / 3, -8, 0, 26)
-				b.Position = UDim2.new((i - 1) / 3, 4, 0, 290)
-				b.BorderSizePixel = 0
-				applyFont(b, true)
-				b.TextSize = 11
-				b.Parent = cryptContainer
-				local bCorner = Instance.new("UICorner")
-				bCorner.CornerRadius = UDim.new(0, 6)
-				bCorner.Parent = b
-				local bStroke = Instance.new("UIStroke")
-				bStroke.Thickness = 1.2
-				bStroke.Parent = b
-				afterClearBtns[i] = { btn = b, stroke = bStroke, key = opt.key, label = opt.label }
-			end
-
-			local function refreshAfterClearRadio()
-				local cur = HUB.Config.dungeonAfterClear or "wait"
-				for _, item in ipairs(afterClearBtns) do
-					local on = (item.key == cur)
-					item.btn.BackgroundColor3 = on and THEME.BtnGreen or THEME.BtnOff
-					item.btn.TextColor3 = on and Color3.fromRGB(255, 255, 255) or THEME.TextDark
-					item.btn.Text = (on and "✓ " or "") .. item.label
-					item.stroke.Color = on and THEME.BtnGreenStroke or THEME.BtnOffStroke
-				end
-			end
-			refreshAfterClearRadio()
-
-			for _, item in ipairs(afterClearBtns) do
-				HUB:AddConnection(item.btn.MouseButton1Click:Connect(function()
-					HUB.Config.dungeonAfterClear = item.key
-					refreshAfterClearRadio()
-					if HUB.Config.autoSave then saveConfig() end
-				end))
-			end
-
 			-- -------------------------------------------------------------------------
 			-- องค์ประกอบภายใน goldContainer (Gold Dungeon)
 			-- -------------------------------------------------------------------------
@@ -6079,7 +6244,7 @@ do
 			lblGoldNotice.Size = UDim2.new(1, -20, 0, 20)
 			lblGoldNotice.Position = UDim2.new(0, 10, 0, 86)
 			lblGoldNotice.BackgroundTransparency = 1
-			lblGoldNotice.Text = "ℹ️ Auto Play: ปล่อยเกมจัดการเองไม่ล็อคเป้า · ฟรี 3 รอบ/วัน (สูงสุด 3M Gold)"
+			lblGoldNotice.Text = "ℹ️ Auto Play: ปล่อยเกมจัดการเอง · ฟรี 3 รอบ/วัน (ไม่ใช้กุญแจ · รองรับ Replay)"
 			lblGoldNotice.TextColor3 = Color3.fromRGB(180, 210, 255)
 			lblGoldNotice.TextSize = 10
 			lblGoldNotice.TextXAlignment = Enum.TextXAlignment.Left
@@ -6105,12 +6270,12 @@ do
 					btnCrypt.Text = "🎃 Crypt"
 					bcStroke.Color = THEME.BtnOffStroke
 
-					subPanel.Size = UDim2.new(1, -24, 0, 245)
+					subPanel.Size = UDim2.new(1, -24, 0, 301)
 					if setExpandHeight then
-						setExpandHeight(245, 329)
+						setExpandHeight(301, 385)
 					end
 					if card and card.Size.Y.Offset > 74 then
-						card.Size = UDim2.new(1, 0, 0, 329)
+						card.Size = UDim2.new(1, 0, 0, 385)
 					end
 				else
 					btnCrypt.BackgroundColor3 = THEME.BtnGreen
@@ -18930,45 +19095,7 @@ do
 	HUB.GetBrazierTargets = getBrazierTargets
 	HUB.RunBrazierSession = runBrazierSession
 
-	-- ===== Replay / Leave หลังเคลียร์ดันเจี้ยน (ใช้ข้อมูลและ remote ที่เกมใช้จริง) =====
-	-- DungeonAction: "replayStart" (หัวหน้าขอ replay), "replayVote" (true/false ตอบป๊อปอัป), "leave" (ออกจากดันเจี้ยน)
-	-- Attribute: DungeonReplayLeader (UserId ของหัวหน้า replay), DungeonReturnAt (เวลา Server ที่จะส่งกลับเมือง)
-	-- ปุ่ม REPLAY ของเกมจะแสดงเมื่อเหลือมากกว่า 4 วินาที จึงเผื่อไว้ 0.5 วินาที
-	local REPLAY_MIN_REMAINING = 4.5
-
-	local function fireDungeonAction(action, ...)
-		local remotesFolder = game:GetService("ReplicatedStorage"):FindFirstChild("Remotes")
-		local da = remotesFolder and remotesFolder:FindFirstChild("DungeonAction")
-		if not (da and da:IsA("RemoteEvent")) then return false end
-		local ok = pcall(da.FireServer, da, action, ...)
-		return ok
-	end
-
-	local function getReplayRemaining()
-		local returnAt = tonumber(workspace:GetAttribute("DungeonReturnAt"))
-		if not returnAt then return 0 end
-		return returnAt - workspace:GetServerTimeNow()
-	end
-
-	local function isReplayLeader()
-		return workspace:GetAttribute("DungeonReplayLeader") == LocalPlayer.UserId
-	end
-
-	local function isClearSummaryOpen()
-		local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-		local clr = pg and pg:FindFirstChild("LumiDungeonClear")
-		return clr ~= nil and clr.Enabled == true
-	end
-
-	-- ป๊อปอัป "X wants to replay!" (LumiDungeonReplay.Enabled + ReplayPop.Visible)
-	local function getReplayPopup()
-		local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-		local gui = pg and pg:FindFirstChild("LumiDungeonReplay")
-		if not (gui and gui.Enabled) then return nil end
-		local pop = gui:FindFirstChild("ReplayPop", true)
-		if pop and pop.Visible then return pop end
-		return nil
-	end
+	-- (ตัวช่วย Post-Clear / Replay ถูกย้ายไปเป็น HUB.ExecuteAfterClearAction ร่วมกับ Gold Worker แล้ว)
 	local function getDungeonBossDoor()
 		local hw = workspace:FindFirstChild("Halloween")
 		if hw then
@@ -19574,13 +19701,7 @@ do
 
 			local dState = workspace:GetAttribute("DungeonState")
 			if dState ~= "cleared" then
-				if HUB.AfterClear ~= nil then
-					HUB.LastReplayState = nil
-					HUB.LastDungeonSummary = nil
-					HUB.LastDungeonReward = nil
-				end
-				HUB.AfterClear = nil
-				HUB.DungeonClearHold = false
+				HUB.ResetDungeonAfterClearState()
 			end
 			local dStep = tonumber(workspace:GetAttribute("DungeonStep")) or 1
 			if dStep ~= lastStep then
@@ -19604,39 +19725,18 @@ do
 			if dState == "cleared" then
 				HUB.EnsureDungeonListeners()
 				local afterClear = HUB.Config.dungeonAfterClear or "wait"
-				local ac = HUB.AfterClear
-				if not ac then
-					ac = {
-						leaveFired = false,
-						replayStarts = 0,
-						lastReplayStart = 0,
-						lastReplayVote = 0,
-						lastKeyBuyAttempt = 0,
-						lastChestTrigger = 0,
-						chestDoneAt = nil,
-						petFinishedAt = nil,
-						startedAt = os.clock(),
-						navCancelled = false,
-						buyInFlight = nil,
-						buyConfirmedAt = nil,
-						triedBuyMethods = {},
-						leaderBuyBlocked = false,
-						memberBuyBlocked = false,
-						popOpenedAt = nil,
-					}
-					HUB.AfterClear = ac
-				end
-				local remaining = getReplayRemaining()
+				local ac = HUB.EnsureAfterClearState()
+				local remaining = HUB.GetReplayRemaining()
 				-- เวลาที่เหลือก่อนเกมส่งกลับเมือง (ถ้าไม่มี DungeonReturnAt ใช้ 60 วิจากตอนเคลียร์)
 				local timeLeft = workspace:GetAttribute("DungeonReturnAt") ~= nil and remaining or (60 - (os.clock() - ac.startedAt))
 				-- โอกาสสุดท้าย: ใกล้ถูกส่งกลับแล้ว กล่องที่ยังไม่เปิดจะหายอยู่ดี ⇒ เลิกรอแล้วทำ action
-				local lastChance = timeLeft <= REPLAY_MIN_REMAINING + 1.5
+				local lastChance = timeLeft <= HUB.REPLAY_MIN_REMAINING + 1.5
 				local CHEST_SPAWN_GRACE = 8
 				local graceOver = (os.clock() - ac.startedAt) >= CHEST_SPAWN_GRACE
 				local statusTxt = nil
 				local popPre = nil
 				if afterClear == "replay" then
-					popPre = getReplayPopup()
+					popPre = HUB.GetReplayPopup()
 				end
 
 				-- ตัวช่วย: มีของที่ตกอยู่ใกล้จุดนี้หรือไม่ (สัตว์เลี้ยงจะเก็บของจากจุดเหล่านี้)
@@ -19689,8 +19789,8 @@ do
 										return not HUB.Alive or not HUB.Config.autoPlayDungeon
 											or workspace:GetAttribute("DungeonState") ~= "cleared"
 											or not chest.Parent or isExitChestOpened(chest)
-											or (curAfterClear == "replay" and getReplayPopup() ~= nil)
-											or (workspace:GetAttribute("DungeonReturnAt") ~= nil and getReplayRemaining() <= REPLAY_MIN_REMAINING + 1.5)
+											or (curAfterClear == "replay" and HUB.GetReplayPopup() ~= nil)
+											or (workspace:GetAttribute("DungeonReturnAt") ~= nil and HUB.GetReplayRemaining() <= HUB.REPLAY_MIN_REMAINING + 1.5)
 											or not (HUB.IsDungeonPlace and HUB.IsDungeonPlace())
 									end
 								})
@@ -19704,7 +19804,7 @@ do
 				end
 				if lastChance then chestFinished = true end
 
-				local popNow = getReplayPopup()
+				local popNow = HUB.GetReplayPopup()
 				local replayImmediate = (afterClear == "replay") and (popNow ~= nil)
 
 				-- C) รอให้สัตว์เลี้ยงเก็บของที่ตกหลังเปิดกล่องเสร็จ (หยุดเมื่อไม่มีของใกล้ตัว หรือครบ 8 วิ; ข้ามทันทีเมื่อ ReplayPop เปิด)
@@ -19739,79 +19839,10 @@ do
 				if (not replayImmediate) and petFinished and #partyPending > 0 then
 					statusTxt = string.format("สถานะ: รอเพื่อนเปิดกล่องจบดัน (%s) · เหลือ %d วิ 🎁", table.concat(partyPending, ", "), math.max(0, math.floor(timeLeft)))
 				elseif replayImmediate or petFinished then
-					if afterClear == "replay" then
-						local pop = popNow or getReplayPopup()
-						local buyBtn = pop and pop:FindFirstChild("ReplayBuyKey", true)
-						local acceptBtn = pop and pop:FindFirstChild("ReplayAccept", true)
-						local dungeonId = workspace:GetAttribute("DungeonId")
-						local replayState = nil
-						if type(HUB.LastReplayState) == "table" then
-							replayState = HUB.LastReplayState.data
-						end
-						local hasAccessNow, accessReason = HUB.HasDungeonAccess(dungeonId)
-						local waitUnknownQuota = (accessReason == "need_key_unknown") and (not isClearSummaryOpen()) and ((os.clock() - ac.startedAt) < 1.5)
-						local decision = HUB.EvaluateReplayAction({
-							isLeader = isReplayLeader(),
-							soloRun = #Players:GetPlayers() <= 1,
-							popOpen = (pop ~= nil),
-							clearGuiEnabled = isClearSummaryOpen(),
-							hasAccess = hasAccessNow,
-							waitUnknownQuota = waitUnknownQuota,
-							noKeyDungeon = HUB.IsNoKeyDungeon(dungeonId),
-							autoBuyKey = (HUB.Config.dungeonAutoBuyKey ~= false),
-							silver = tonumber(LocalPlayer:GetAttribute("Silver")) or 0,
-							keyCount = HUB.GetDungeonKeyCount(),
-							keyPrice = HUB.GetDungeonKeyPrice(),
-							remaining = remaining,
-							minRemaining = REPLAY_MIN_REMAINING,
-							timeSincePetDone = os.clock() - (ac.petFinishedAt or ac.chestDoneAt or ac.startedAt),
-							replayState = replayState,
-							buyBtnVisible = (buyBtn ~= nil and buyBtn.Visible == true),
-							buyBtnCanBuy = (buyBtn ~= nil and buyBtn:GetAttribute("CanBuy") == true),
-							acceptVoted = (acceptBtn ~= nil and acceptBtn:GetAttribute("Voted") == true) or (type(replayState) == "table" and replayState.Vote == true),
-							ac = ac,
-							now = os.clock(),
-							preferredMethod = HUB.VerifiedDungeonBuyMethod,
-						})
-
-						if decision.action == "buyKey" then
-							local nowClock = os.clock()
-							ac.lastKeyBuyAttempt = nowClock
-							local snapKeys = HUB.GetDungeonKeyCount()
-							local snapSilver = tonumber(LocalPlayer:GetAttribute("Silver")) or 0
-							if fireDungeonAction(decision.remoteArg) then
-								ac.buyInFlight = {
-									beforeKeys = snapKeys,
-									beforeSilver = snapSilver,
-									keyPrice = decision.keyPrice or HUB.GetDungeonKeyPrice(),
-									sentAt = nowClock,
-									method = decision.method,
-								}
-							end
-						elseif decision.action == "replayStart" then
-							if fireDungeonAction("replayStart") then
-								ac.lastReplayStart = os.clock()
-								ac.replayStarts = (ac.replayStarts or 0) + 1
-								HUB.Stats.replayRequests = (HUB.Stats.replayRequests or 0) + 1
-							end
-						elseif decision.action == "replayStartForBuy" then
-							ac.triedBuyMethods[decision.method] = true
-							if fireDungeonAction("replayStart") then
-								ac.lastReplayStart = os.clock()
-							end
-						elseif decision.action == "replayVote" then
-							ac.lastReplayVote = os.clock()
-							fireDungeonAction("replayVote", true)
-						end
-						statusTxt = decision.status
-					elseif afterClear == "leave" then
-						if not ac.leaveFired then
-							ac.leaveFired = fireDungeonAction("leave") and true or false
-						end
-						statusTxt = ac.leaveFired and "สถานะ: กำลังออกจากดันเจี้ยนตามที่ตั้งไว้ 🚪" or "สถานะ: ส่งคำสั่งออกจากดันเจี้ยน... 🚪"
-					else
-						statusTxt = "สถานะ: เคลียร์ดันเจี้ยนสำเร็จ! รอดันเจี้ยนส่งตัวกลับเมือง... 🏛️"
-					end
+					statusTxt = HUB.ExecuteAfterClearAction(workspace:GetAttribute("DungeonId"), {
+						pop = popNow or HUB.GetReplayPopup(),
+						remaining = remaining,
+					})
 				elseif not chestFinished then
 					statusTxt = "สถานะ: กำลังเปิดกล่องจบดันเจี้ยน... 🎁"
 				else
@@ -20368,16 +20399,31 @@ do
 				continue
 			end
 
-			-- 1. ตรวจสอบสถานะจบดันเจี้ยน (Summary / Time up)
+			-- 1. ตรวจสอบสถานะจบดันเจี้ยน (Summary / Time up / Replay / Leave / Wait)
 			local dObj = workspace:GetAttribute("DungeonObjective")
 			local dState = workspace:GetAttribute("DungeonState")
+			if dState ~= "cleared" and dObj ~= "Time up!" then
+				HUB.ResetDungeonAfterClearState()
+			end
 			if dObj == "Time up!" or dState == "cleared" then
+				HUB.EnsureDungeonListeners()
+				HUB.DungeonClearHold = true
+				if HUB.IsGameAutoActive() then HUB.DisableGameAutoPlay() end
+				if HUB.Navigating then HUB.CancelNavigation() end
 				if hum then hum:Move(Vector3.zero, false) end
 				local totalGold = workspace:GetAttribute("DungeonPartyGold") or 0
-				if HUB.UI and HUB.UI.DungeonStatusLabel then
-					HUB.UI.DungeonStatusLabel.Text = string.format("สถานะ: Gold Run สิ้นสุด! ได้รับทองรวม %s Gold · รอกลับเมือง... 💰", formatComma(totalGold))
+				local statusTxt = nil
+				if dState == "cleared" then
+					statusTxt = HUB.ExecuteAfterClearAction(currentDungeonId or "gold", {
+						remaining = HUB.GetReplayRemaining(),
+						waitStatus = string.format("สถานะ: Gold Run สิ้นสุด! ได้รับทองรวม %s Gold · รอกลับเมือง... 💰", formatComma(totalGold)),
+					})
+				else
+					statusTxt = string.format("สถานะ: Gold Run สิ้นสุด! ได้รับทองรวม %s Gold · กำลังสรุปผล... 💰", formatComma(totalGold))
 				end
-				task.wait(1.0)
+				if HUB.UI and HUB.UI.DungeonStatusLabel and statusTxt then
+					HUB.UI.DungeonStatusLabel.Text = statusTxt
+				end
 				continue
 			end
 
