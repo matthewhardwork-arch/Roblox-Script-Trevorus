@@ -1,5 +1,5 @@
 -- =========================================================================
--- Hunting Together Hub (v10.32)
+-- Hunting Together Hub (v10.33)
 -- เกม: 🎃 [HALLOWEEN] Hunting Together (Beta Test) · place 117483759937632
 -- Modules: Character Stats Style GUI · Ground-Truth Farm Automation · Settings
 --
@@ -11,7 +11,7 @@
 --         .workbuddy-ai/memory/Hunting Together_CHANGELOG.md
 -- =========================================================================
 
-local VERSION = "10.32"
+local VERSION = "10.33"
 local HUB_KEY = "HuntingTogetherHub"
 local GUI_NAME = "HuntingTogetherHubGui"
 local CFG_FILE = "HuntingTogether_Config.json"
@@ -826,15 +826,25 @@ do
 						if type(a2) == "table" then
 							HUB.LastDungeonSelect = { data = a2, receivedAt = os.clock() }
 						end
-					elseif a1 == "ready" then
+					elseif a1 == "ready" or a1 == "readystate" then
 						if type(a2) == "table" and a2.Id then
 							HUB.LastReadyId = a2.Id
+							HUB.LastReadyData = a2
 						end
+					elseif a1 == "cancel" then
+						if a2 == nil or HUB.LastReadyId == a2 then
+							HUB.LastReadyId = nil
+							HUB.LastReadyData = nil
+						end
+					elseif a1 == "countdown" then
+						HUB.LastReadyId = nil
+						HUB.LastReadyData = nil
 					elseif a1 == "teleporting" then
 						HUB.LastReplayState = nil
 						HUB.LastDungeonSummary = nil
 						HUB.LastDungeonReward = nil
 						HUB.LastReadyId = nil
+						HUB.LastReadyData = nil
 					end
 				end))
 			end
@@ -1312,6 +1322,60 @@ do
 		else
 			return opts.waitStatus or "สถานะ: เคลียร์ดันเจี้ยนสำเร็จ! รอดันเจี้ยนส่งตัวกลับเมือง... 🏛️"
 		end
+	end
+
+	-- ===== Shared ReadyCheck Helpers (Lobby Ready: Crypt, Gold, Party Finder) =====
+	function HUB.FindReadyCheckFrame()
+		local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:FindFirstChild("PlayerGui")
+		if not pg then return nil end
+		local lrc = pg:FindFirstChild("LumiReadyCheck")
+		if lrc and (not lrc:IsA("ScreenGui") or lrc.Enabled == true) then
+			local rc = lrc:FindFirstChild("ReadyCheck")
+			if rc and rc:IsA("GuiObject") and rc.Visible == true then
+				return rc
+			end
+		end
+		local ldw = pg:FindFirstChild("LumiDungeonWindows")
+		if ldw and (not ldw:IsA("ScreenGui") or ldw.Enabled == true) then
+			local rc = ldw:FindFirstChild("ReadyCheck")
+			if rc and rc:IsA("GuiObject") and rc.Visible == true then
+				return rc
+			end
+		end
+		return nil
+	end
+
+	function HUB.IsSelfReadyInPayload()
+		local data = HUB.LastReadyData
+		if type(data) ~= "table" or type(data.Members) ~= "table" then
+			return false
+		end
+		local myUid = LocalPlayer.UserId
+		for _, m in ipairs(data.Members) do
+			if type(m) == "table" and m.UserId == myUid then
+				return m.Ready == true
+			end
+		end
+		return false
+	end
+
+	function HUB.FindReadyButtonInFrame(rc)
+		if not rc then return nil end
+		for _, descendant in ipairs(rc:GetDescendants()) do
+			if descendant:IsA("GuiButton") and descendant.Visible then
+				local lbl = descendant:FindFirstChild("Label") or descendant:FindFirstChildWhichIsA("TextLabel")
+				local txt = ""
+				if lbl and lbl:IsA("TextLabel") then
+					txt = lbl.Text
+				elseif descendant:IsA("TextButton") then
+					txt = descendant.Text
+				end
+				if txt == "Ready" then
+					return descendant
+				end
+			end
+		end
+		return nil
 	end
 end
 
@@ -20665,10 +20729,8 @@ do
 		return true, false, nil -- Solo: treated as leader
 	end
 
-	local function pressDungeonReady()
-		local pg = LocalPlayer:FindFirstChild("PlayerGui")
-		local ldw = pg and pg:FindFirstChild("LumiDungeonWindows")
-		local rc = ldw and ldw:FindFirstChild("ReadyCheck")
+	local function pressDungeonReady(rcHint)
+		local rc = rcHint or (HUB.FindReadyCheckFrame and HUB.FindReadyCheckFrame())
 		local pressed = false
 		local da = getDungeonActionRemote()
 		local readyId = HUB.LastReadyId
@@ -20679,32 +20741,27 @@ do
 			pressed = true
 		end
 
-		-- ช่องทางเสริม 2: กดปุ่ม "Ready" สีเขียวบน GUI (เฉพาะปุ่มที่มี Label ข้อความว่า "Ready" เท่านั้น ป้องกันกดโดน Not Ready)
-		if rc and rc.Visible then
-			local gc = EXEC.getconnections or rawget(EXEC.env, "getconnections")
-			for _, descendant in ipairs(rc:GetDescendants()) do
-				if (descendant:IsA("TextButton") or descendant:IsA("ImageButton")) and descendant.Name == "KitButton" then
-					local lbl = descendant:FindFirstChild("Label") or descendant:FindFirstChildWhichIsA("TextLabel")
-					if lbl and lbl.Text == "Ready" then
-						local conns = nil
-						if type(gc) == "function" then
-							conns = gc(descendant.Activated)
-						end
-						if conns and #conns > 0 then
-							for _, c in ipairs(conns) do
-								c:Fire()
-								pressed = true
-							end
-						end
-						if not pressed then
-							local fs = EXEC.firesignal or rawget(EXEC.env, "firesignal")
-							if type(fs) == "function" then
-								fs(descendant.MouseButton1Click)
-								fs(descendant.Activated)
-								pressed = true
-							end
-						end
-						break
+		-- ช่องทางเสริม 2: กดปุ่ม "Ready" สีเขียวบน GUI (รองรับทุกปุ่ม GuiButton ที่มีข้อความ "Ready" เพื่อป้องกันพลาดโดน Not Ready)
+		if (not pressed) and rc and rc.Visible then
+			local readyBtn = HUB.FindReadyButtonInFrame and HUB.FindReadyButtonInFrame(rc)
+			if readyBtn then
+				local gc = EXEC.getconnections or rawget(EXEC.env, "getconnections")
+				local conns = nil
+				if type(gc) == "function" then
+					conns = gc(readyBtn.Activated)
+				end
+				if conns and #conns > 0 then
+					for _, c in ipairs(conns) do
+						c:Fire()
+						pressed = true
+					end
+				end
+				if not pressed then
+					local fs = EXEC.firesignal or rawget(EXEC.env, "firesignal")
+					if type(fs) == "function" then
+						fs(readyBtn.MouseButton1Click)
+						fs(readyBtn.Activated)
+						pressed = true
 					end
 				end
 			end
@@ -20726,18 +20783,21 @@ do
 			task.wait(0.5)
 			if not HUB.Alive or EXEC.env.HuntingTogetherHub_Token ~= MY_TOKEN then break end
 
-			if not HUB.Config.autoJoinDungeon or HUB.Config.dungeonAutoJoin == false then
+			-- เปิด Auto Ready ให้ทำงานได้ตราบใดที่ระบบดันเจี้ยนฝั่งใดฝั่งหนึ่งเปิดอยู่ (Crypt/Gold Auto Play หรือ Auto Join)
+			if (not HUB.Config.autoJoinDungeon) and (not HUB.Config.autoPlayDungeon) then
 				task.wait(1.5)
 				continue
 			end
 
 			HUB.EnsureDungeonListeners()
 
-			-- หากอยู่ในดันเจี้ยนแล้ว: พักรอและส่งต่อให้ Auto Play Dungeon (ล้างแคช dungeonselect เก่าไว้รับค่าใหม่ตอนกลับเมือง)
+			-- หากอยู่ในดันเจี้ยนแล้ว: พักรอและส่งต่อให้ Auto Play Dungeon (ล้างแคช dungeonselect/ready เก่า)
 			local inDungeon = HUB.IsDungeonPlace and HUB.IsDungeonPlace()
 			if inDungeon then
 				lastDungeonStatus = true
 				HUB.LastDungeonSelect = nil
+				HUB.LastReadyId = nil
+				HUB.LastReadyData = nil
 				task.wait(2.5)
 				continue
 			end
@@ -20749,27 +20809,28 @@ do
 				HUB.LastDungeonSelect = nil
 			end
 
-			local char = LocalPlayer.Character
-			local root = char and char:FindFirstChild("HumanoidRootPart")
-			local hum = char and char:FindFirstChildOfClass("Humanoid")
-			if not root or not hum or hum.Health <= 0 then
-				task.wait(1.0)
-				continue
-			end
-
-			-- 1. ตรวจจับหน้าต่าง Ready Check ก่อนเสมอ (ทั้งหัวหน้าและสมาชิก)
-			local pg = LocalPlayer:FindFirstChild("PlayerGui")
-			local ldw = pg and pg:FindFirstChild("LumiDungeonWindows")
-			local rc = ldw and ldw:FindFirstChild("ReadyCheck")
-			if rc and rc.Visible then
+			-- 1. ตรวจจับหน้าต่าง Ready Check ก่อนเสมอ (รองรับทั้ง LumiReadyCheck ใหม่และ LumiDungeonWindows เดิม · ทั้งตอนเปิดและปิด Auto Join)
+			local rc = HUB.FindReadyCheckFrame and HUB.FindReadyCheckFrame()
+			if rc then
 				if HUB.Config.dungeonAutoReady ~= false then
-					local targetDungeon = HUB.Config.dungeonSelected or "halloween"
-					local isGold = (targetDungeon == "gold")
+					local readyBtn = HUB.FindReadyButtonInFrame and HUB.FindReadyButtonInFrame(rc)
+					local alreadyReady = HUB.IsSelfReadyInPayload and HUB.IsSelfReadyInPayload()
+					if alreadyReady or ((not readyBtn) and HUB.LastReadyId ~= nil and type(HUB.LastReadyData) == "table") then
+						if HUB.UI.JoinDungeonStatusLabel then
+							HUB.UI.JoinDungeonStatusLabel.Text = "สถานะ: กด Ready แล้ว · รอสมาชิกในปาร์ตี้... ⏳"
+						end
+						task.wait(0.5)
+						continue
+					end
+
+					local readyData = HUB.LastReadyData
+					local readyDungeonId = (type(readyData) == "table" and readyData.DungeonId) or HUB.Config.dungeonSelected or "halloween"
+					local isNoKey = (HUB.IsNoKeyDungeon and HUB.IsNoKeyDungeon(readyDungeonId)) or (readyDungeonId == "gold")
 					local keyCount = getDungeonKeyCount()
-					local freeAvailable, _, hasHandshake = hasFreeRuns(targetDungeon)
+					local freeAvailable, _, hasHandshake = hasFreeRuns(readyDungeonId)
 					local keyPrice = HUB.GetDungeonKeyPrice()
 					local silver = tonumber(LocalPlayer:GetAttribute("Silver")) or 0
-					if (not isGold) and hasHandshake and (not freeAvailable) and keyCount <= 0 and HUB.Config.dungeonAutoBuyKey ~= false and silver >= keyPrice and (tick() - lastBuyAttempt >= 3.0) then
+					if (not isNoKey) and hasHandshake and (not freeAvailable) and keyCount <= 0 and HUB.Config.dungeonAutoBuyKey ~= false and silver >= keyPrice and (tick() - lastBuyAttempt >= 3.0) then
 						lastBuyAttempt = tick()
 						if HUB.UI.JoinDungeonStatusLabel then
 							HUB.UI.JoinDungeonStatusLabel.Text = "สถานะ: ReadyCheck ขึ้นและกุญแจหมด -> กำลังซื้อกุญแจก่อนกด Ready... 🔑"
@@ -20778,16 +20839,30 @@ do
 					end
 					if tick() - lastReadyCheck >= 1.0 then
 						lastReadyCheck = tick()
-						local ok = pressDungeonReady()
+						local ok = pressDungeonReady(rc)
 						if ok then
 							HUB.Stats.dungeonReadyChecks = (HUB.Stats.dungeonReadyChecks or 0) + 1
 							if HUB.UI.JoinDungeonStatusLabel then
-								HUB.UI.JoinDungeonStatusLabel.Text = "สถานะ: ตรวจพบหน้าต่าง -> กด Ready สำเร็จ! ✅"
+								HUB.UI.JoinDungeonStatusLabel.Text = "สถานะ: ตรวจพบหน้าต่าง Ready -> กด Ready สำเร็จ! ✅"
 							end
 						end
 					end
 				end
 				task.wait(0.5)
+				continue
+			end
+
+			-- หากปิด Auto Join (หรือ autoJoinDungeon == false) ให้พักรอเฉพาะ Auto Ready โดยไม่เดินไปหน้า GateKeeper
+			if (not HUB.Config.autoJoinDungeon) or (HUB.Config.dungeonAutoJoin == false) then
+				task.wait(0.8)
+				continue
+			end
+
+			local char = LocalPlayer.Character
+			local root = char and char:FindFirstChild("HumanoidRootPart")
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			if not root or not hum or hum.Health <= 0 then
+				task.wait(1.0)
 				continue
 			end
 
