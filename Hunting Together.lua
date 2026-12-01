@@ -1,5 +1,5 @@
 -- =========================================================================
--- Hunting Together Hub (v10.29)
+-- Hunting Together Hub (v10.30)
 -- เกม: 🎃 [HALLOWEEN] Hunting Together (Beta Test) · place 117483759937632
 -- Modules: Character Stats Style GUI · Ground-Truth Farm Automation · Settings
 --
@@ -11,14 +11,14 @@
 --         .workbuddy-ai/memory/Hunting Together_CHANGELOG.md
 -- =========================================================================
 
-local VERSION = "10.29"
+local VERSION = "10.30"
 local HUB_KEY = "HuntingTogetherHub"
 local GUI_NAME = "HuntingTogetherHubGui"
 local CFG_FILE = "HuntingTogether_Config.json"
 
 -- ===== 1. ตรวจสอบสภาพแวดล้อมและความพร้อมของ Client (Auto-Execute Resilience) =====
 local EXEC = { env = getgenv() }
-for _, name in ipairs({ "readfile", "writefile", "isfile", "isfolder", "makefolder", "firesignal", "queue_on_teleport", "hookfunction", "hookmetamethod", "getgc", "getinfo", "getconstants", "getupvalues", "setupvalue", "getconnections", "fireproximityprompt" }) do
+for _, name in ipairs({ "readfile", "writefile", "isfile", "isfolder", "makefolder", "firesignal", "queue_on_teleport", "hookfunction", "hookmetamethod", "getgc", "getinfo", "getconstants", "getupvalues", "setupvalue", "getconnections", "fireproximityprompt", "filtergc" }) do
 	EXEC[name] = rawget(EXEC.env, name) or (debug and debug[name])
 end
 
@@ -2106,7 +2106,7 @@ do
 	-- ตารางกฎสเตตัสต้องห้าม (Forbidden Stats) ตามชนิดของอุปกรณ์
 	local FORBIDDEN_RULES = {
 		melee_phys   = { INT = true, MATK = true, RangedDmg = true },                 -- อาวุธตีใกล้ (รวม Hand Wraps / MuayThai): ห้ามมี INT, MATK, RangedDmg (DEX ให้ HIT/ATK/ASPD)
-		ranged_phys  = { INT = true, MATK = true, MeleeDmg = true },                  -- อาวุธตีไกล/ธนู: ห้ามมี INT, MATK, MeleeDmg (STR ให้ ATK/Weight)
+		ranged_phys  = { INT = true, MATK = true, MeleeDmg = true },                  -- อาวุธตีไกล (ธนู / ปืนคู่ Twin Revolvers): ห้ามมี INT, MATK, MeleeDmg (STR ให้ ATK/Weight)
 		magic_weapon = { STR = true, ATK = true, MeleeDmg = true, RangedDmg = true }, -- อาวุธเวททั่วไป (คทา/ไม้เท้า/Skull Staff): ห้ามมีสายกายภาพ
 		flask_magic  = { STR = true, MeleeDmg = true },                               -- อาวุธขวดน้ำยา Alchemist: ห้ามมี STR, MeleeDmg (ปลดล็อก AGI สำหรับขวด)
 		ring_phys    = { INT = true, MATK = true },                                   -- แหวนกายภาพ: ห้ามมี INT, MATK
@@ -2120,8 +2120,9 @@ do
 		local isFlask = id:find("flask") or resolved.IsFlask == true or (rawGear and rawGear.IsFlask == true)
 		local isWraps = id:find("wraps") or resolved.IsWraps == true or (rawGear and rawGear.IsWraps == true)
 		local isSabres = id:find("sabre") or resolved.IsSabres == true or (rawGear and rawGear.IsSabres == true)
+		local isRevolver = id:find("revolver") or resolved.IsRevolver == true or (rawGear and rawGear.IsRevolver == true)
 		if kind == "weapon" then
-			if id:find("bow") then
+			if isRevolver or id:find("bow") or resolved.AttackType == "ranged" or resolved.WeaponType == "bow" then
 				return "ranged_phys"
 			elseif isFlask then
 				return "flask_magic"
@@ -2162,11 +2163,19 @@ do
 			return ItemTier.InvCache
 		end
 		local now = os.clock()
-		if now - lastGcAttempt < 3.0 then
+		local hasFilterGc = (type(EXEC.filtergc) == "function")
+		local cooldown = hasFilterGc and 3.0 or 10.0
+		if now - lastGcAttempt < cooldown then
 			return nil
 		end
 		lastGcAttempt = now
-		if type(EXEC.getgc) == "function" then
+		if hasFilterGc then
+			local okF, match = pcall(EXEC.filtergc, "table", { Keys = { "cellOf", "cells" } }, true)
+			if okF and type(match) == "table" and rawget(match, "cellOf") and rawget(match, "cells") then
+				ItemTier.InvCache = match
+				return match
+			end
+		elseif type(EXEC.getgc) == "function" then
 			for _, obj in ipairs(EXEC.getgc(true)) do
 				if type(obj) == "table" and rawget(obj, "cellOf") and rawget(obj, "cells") then
 					ItemTier.InvCache = obj
@@ -3748,28 +3757,41 @@ do
 		end
 	end)
 
-	-- Background Heartbeat (ทุก 1.5 วินาทีขณะหน้าต่างเปิดอยู่ เพื่อ sync ข้อมูลแบบ Zero-Flicker)
+	-- Background Heartbeat (ทุก 1.5 วินาทีขณะหน้าต่างเปิดอยู่ เพื่อ sync ข้อมูลแบบ Zero-Flicker — แคช GUI refs ลด FindFirstChild(..., true))
 	task.spawn(function()
+		local cachedInvWin, cachedBagScreen, cachedHuntShop, cachedHuntReroll, cachedLumiRefine, cachedHuntStorage
 		while HUB.Alive and EXEC.env.HuntingTogetherHub_Token == MY_TOKEN do
 			task.wait(1.5)
 			if not HUB.Alive or EXEC.env.HuntingTogetherHub_Token ~= MY_TOKEN then break end
 			if HUB.Config.itemTierBadges and not _scheduledUpdateThread then
 				local pgui = LocalPlayer:FindFirstChild("PlayerGui")
 				if pgui then
-					local lumi = pgui:FindFirstChild("LumiInventory")
-					local invWin = lumi and lumi:FindFirstChild("InventoryWindow", true)
-					local bagScreen = pgui:FindFirstChild("LumiBagScreen")
-					local huntShop = pgui:FindFirstChild("HuntShop")
-					local huntReroll = pgui:FindFirstChild("HuntReroll")
-					local lumiRefine = pgui:FindFirstChild("LumiRefine")
-					local huntStorage = pgui:FindFirstChild("HuntStorage")
+					if not cachedInvWin or not cachedInvWin.Parent then
+						local lumi = pgui:FindFirstChild("LumiInventory")
+						cachedInvWin = lumi and lumi:FindFirstChild("InventoryWindow", true)
+					end
+					if not cachedBagScreen or not cachedBagScreen.Parent then
+						cachedBagScreen = pgui:FindFirstChild("LumiBagScreen")
+					end
+					if not cachedHuntShop or not cachedHuntShop.Parent then
+						cachedHuntShop = pgui:FindFirstChild("HuntShop")
+					end
+					if not cachedHuntReroll or not cachedHuntReroll.Parent then
+						cachedHuntReroll = pgui:FindFirstChild("HuntReroll")
+					end
+					if not cachedLumiRefine or not cachedLumiRefine.Parent then
+						cachedLumiRefine = pgui:FindFirstChild("LumiRefine")
+					end
+					if not cachedHuntStorage or not cachedHuntStorage.Parent then
+						cachedHuntStorage = pgui:FindFirstChild("HuntStorage")
+					end
 
-					local isAnyOpen = (invWin and invWin.Visible)
-						or (bagScreen and bagScreen.Enabled)
-						or (huntShop and huntShop.Enabled)
-						or (huntReroll and huntReroll.Enabled)
-						or (lumiRefine and lumiRefine.Enabled)
-						or (huntStorage and huntStorage.Enabled)
+					local isAnyOpen = (cachedInvWin and cachedInvWin.Visible)
+						or (cachedBagScreen and cachedBagScreen.Enabled)
+						or (cachedHuntShop and cachedHuntShop.Enabled)
+						or (cachedHuntReroll and cachedHuntReroll.Enabled)
+						or (cachedLumiRefine and cachedLumiRefine.Enabled)
+						or (cachedHuntStorage and cachedHuntStorage.Enabled)
 					if isAnyOpen then
 						ItemTier.UpdateBadges()
 					end
@@ -6336,7 +6358,7 @@ do
 			{
 				Id = "WeaponPhysRanged",
 				Name = "🏹 อาวุธกายระยะไกล (Ranged Phys)",
-				Sub = "กลุ่ม: ธนู (Bow)",
+				Sub = "กลุ่ม: ธนู (Bow) / ปืนคู่ (Twin Revolvers)",
 				SampleKey = "Items/bow_t5",
 				FallbackIcon = "rbxassetid://95385333161493",
 				Specials = { "CRIT", "AtkPercent", "AtkMatkPercent", "Pierce", "ASPD", "CritDmg", "SkillSingle", "SkillAoe" },
@@ -12145,7 +12167,8 @@ do
 		local grp = (resolved and GearData and type(GearData.GroupOf) == "function" and GearData.GroupOf(resolved))
 		if grp == "WeaponPhys" then
 			local idLower = string.lower(tostring(data.Id or (resolved and resolved.Id) or id or ""))
-			if (resolved and (resolved.SubKind == "bow" or resolved.WeaponType == "bow")) or idLower:find("bow") then
+			if (resolved and (resolved.SubKind == "bow" or resolved.WeaponType == "bow" or resolved.IsRevolver == true or resolved.AttackType == "ranged"))
+				or idLower:find("bow") or idLower:find("revolver") then
 				grp = "WeaponPhysRanged"
 			else
 				grp = "WeaponPhysMelee"
@@ -13987,6 +14010,12 @@ do
 	local _lastMonsterDataRetry = 0
 	local _cachedElementData = nil
 	local _lastElementDataRetry = 0
+	local _cachedWbModel = nil
+	local _lastWbTargetLockAt = 0
+	local _wbRelockTask = nil
+	local _wbCurTargetBound = nil
+	local _lastRawBuffs, _lastDecodedBuffs = nil, nil
+	local _lastRawItems, _lastDecodedItems = nil, nil
 
 	local FALLBACK_WINNING_ELEMENT = {
 		wind = "earth",
@@ -14854,7 +14883,20 @@ do
 		return "retry"
 	end
 
+	local function isValidWorldBossModel(m)
+		if not m or not m:IsA("Model") or not m.Parent then return false end
+		if m:GetAttribute("WorldBossMinion") == true then return false end
+		if m:GetAttribute("AnimDead") == true then return false end
+		local hp = tonumber(m:GetAttribute("HP"))
+		if hp and hp <= 0 then return false end
+		return true
+	end
+
 	local function findWorldBossModel()
+		if isValidWorldBossModel(_cachedWbModel) then
+			return _cachedWbModel
+		end
+		_cachedWbModel = nil
 		local md = getMonsterDataTable()
 		local arenas = HUB.GetWorldBossArenas and HUB.GetWorldBossArenas() or {}
 		for _, m in ipairs(CollectionService:GetTagged("Monster")) do
@@ -14867,6 +14909,7 @@ do
 					or (string.find(mIdLower, "minion", 1, true) ~= nil)
 				if not isMinion then
 					if info and info.WorldBoss == true then
+						_cachedWbModel = m
 						return m
 					end
 					local mNameLower = string.lower(m.Name or "")
@@ -14874,10 +14917,12 @@ do
 						local aId = string.lower(tostring(arena.id or ""))
 						local aName = string.lower(tostring(arena.name or ""))
 						if (aId ~= "" and mIdLower == aId) or (aName ~= "" and string.find(mNameLower, aName, 1, true)) then
+							_cachedWbModel = m
 							return m
 						end
 					end
 					if string.find(mIdLower, "worldboss_", 1, true) and not info then
+						_cachedWbModel = m
 						return m
 					end
 				end
@@ -14885,6 +14930,61 @@ do
 		end
 		return nil
 	end
+
+	-- บังคับล็อคเป้า World Boss (กันเป้าหลุด/ค้างเมื่อผู้เล่นกด UI, ปุ่ม X, หรืออยู่นอกระยะ BotJson.Radius)
+	local function ensureWorldBossTargetLock(wbModel, root, force)
+		if not isValidWorldBossModel(wbModel) or not wbModel.PrimaryPart then
+			return false, "no_boss"
+		end
+		if HUB.IsPlayerDeadOrRespawning and HUB.IsPlayerDeadOrRespawning() then
+			return false, "dead"
+		end
+		if isHomeWarpActive() then
+			return false, "homewarp"
+		end
+		if LocalPlayer:GetAttribute("ActionMode") == true then
+			return false, "action_mode"
+		end
+
+		local ch = LocalPlayer.Character
+		local useRoot = root or (ch and ch:FindFirstChild("HumanoidRootPart"))
+		local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+		if not useRoot or not hum or hum.Health <= 0 then
+			return false, "no_root"
+		end
+
+		-- CombatClient:5364 ตัด TargetLocked ทิ้งอัตโนมัติเมื่อระยะ > 150 studs
+		local dist = (wbModel.PrimaryPart.Position - useRoot.Position).Magnitude
+		if dist > 145.0 then
+			if not HUB.Dodging then
+				hum:MoveTo(wbModel.PrimaryPart.Position)
+			end
+			return false, "too_far"
+		end
+
+		local ct = LocalPlayer:FindFirstChild("CurrentTarget")
+		local curVal = (ct and ct:IsA("ObjectValue")) and ct.Value or nil
+		local isLocked = (LocalPlayer:GetAttribute("TargetLocked") == true)
+		if curVal == wbModel and isLocked then
+			return true, "already_locked"
+		end
+
+		local nowClk = os.clock()
+		if not force and (nowClk - _lastWbTargetLockAt < 0.35) then
+			return false, "throttled"
+		end
+
+		if ct and ct:IsA("ObjectValue") then
+			pcall(function() ct.Value = wbModel end)
+		end
+		local lumiLock = LocalPlayer:FindFirstChild("LumiLockTarget")
+		if lumiLock and lumiLock:IsA("BindableEvent") then
+			pcall(function() lumiLock:Fire(wbModel) end)
+		end
+		_lastWbTargetLockAt = nowClk
+		return true, "locked"
+	end
+	HUB.EnsureWorldBossTargetLock = ensureWorldBossTargetLock
 
 	function HUB.GetWorldBossWinningCoat(bossElement)
 		local defElem = string.lower(tostring(bossElement or ""))
@@ -14968,8 +15068,18 @@ do
 		local hasBuffEntry = false
 		local rawBuffs = (HUB.GetPrivateAttr and HUB.GetPrivateAttr("BuffsJson")) or LocalPlayer:GetAttribute("BuffsJson")
 		if type(rawBuffs) == "string" and #rawBuffs > 0 then
-			local okJ, buffs = pcall(HttpService.JSONDecode, HttpService, rawBuffs)
-			if okJ and type(buffs) == "table" then
+			local buffs = nil
+			if rawBuffs == _lastRawBuffs and type(_lastDecodedBuffs) == "table" then
+				buffs = _lastDecodedBuffs
+			else
+				local okJ, decodedB = pcall(HttpService.JSONDecode, HttpService, rawBuffs)
+				if okJ and type(decodedB) == "table" then
+					_lastRawBuffs = rawBuffs
+					_lastDecodedBuffs = decodedB
+					buffs = decodedB
+				end
+			end
+			if type(buffs) == "table" then
 				for _, b in ipairs(buffs) do
 					if type(b) == "table" and tostring(b.Id or "") == buffId then
 						hasBuffEntry = true
@@ -14991,8 +15101,18 @@ do
 		local count = 0
 		local rawItems = (HUB.GetPrivateAttr and HUB.GetPrivateAttr("ItemsJson")) or LocalPlayer:GetAttribute("ItemsJson")
 		if type(rawItems) == "string" and #rawItems > 0 then
-			local okI, items = pcall(HttpService.JSONDecode, HttpService, rawItems)
-			if okI and type(items) == "table" then
+			local items = nil
+			if rawItems == _lastRawItems and type(_lastDecodedItems) == "table" then
+				items = _lastDecodedItems
+			else
+				local okI, decodedI = pcall(HttpService.JSONDecode, HttpService, rawItems)
+				if okI and type(decodedI) == "table" then
+					_lastRawItems = rawItems
+					_lastDecodedItems = decodedI
+					items = decodedI
+				end
+			end
+			if type(items) == "table" then
 				count = tonumber(items[coatItemId]) or 0
 			end
 		end
@@ -15239,11 +15359,13 @@ do
 							elseif coatReason == "out_of_stock" and coatItemId then
 								coatHint = " · คัมภีร์หมด"
 							end
+							local _, lockReason = ensureWorldBossTargetLock(wbModel, root, false)
+							local lockHint = (lockReason == "action_mode") and " · ปิด ActionMode เพื่อให้ล็อคเป้า" or ""
 							local displayBossName = (type(st.bossName) == "string" and #st.bossName > 0) and st.bossName or "World Boss"
-							setWbStatus(string.format("สถานะ: กำลังสู้ %s (Auto Play ทำงานต่อเนื่อง%s)...", displayBossName, coatHint))
+							setWbStatus(string.format("สถานะ: กำลังสู้ %s (Auto Play ทำงานต่อเนื่อง%s%s)...", displayBossName, coatHint, lockHint))
 							HUB.UserDisabledAuto = false
 							HUB.BotPausingAuto = false
-							if not (HUB.IsPlayerDeadOrRespawning and HUB.IsPlayerDeadOrRespawning()) and not isHomeWarpActive() and not HUB.IsGameAutoActive() and HUB.EnsureGameAutoActive then
+							if LocalPlayer:GetAttribute("ActionMode") ~= true and not (HUB.IsPlayerDeadOrRespawning and HUB.IsPlayerDeadOrRespawning()) and not isHomeWarpActive() and not HUB.IsGameAutoActive() and HUB.EnsureGameAutoActive then
 								HUB.EnsureGameAutoActive(4, 0.25, true)
 							end
 							task.wait(0.25)
@@ -15365,6 +15487,7 @@ do
 			if not HUB.Alive or EXEC.env.HuntingTogetherHub_Token ~= MY_TOKEN then return end
 			local st = HUB.WorldBossState
 			if ev == "notice" then
+				_cachedWbModel = nil
 				local dur = tonumber(a2) or 45
 				st.active = true
 				st.phase = "notice"
@@ -15384,6 +15507,7 @@ do
 					task.spawn(HUB.TriggerAutoWorldBoss)
 				end
 			elseif ev == "warped" then
+				_cachedWbModel = nil
 				st.active = true
 				st.phase = "fighting"
 				st.lastWarpedAt = os.clock()
@@ -15405,6 +15529,7 @@ do
 					end
 				end
 			elseif ev == "back" then
+				_cachedWbModel = nil
 				local endsAt = tonumber(workspace:GetAttribute("WorldBossEndsAt")) or 0
 				if (st.bossDefeatedAt and st.bossDefeatedAt > 0) or endsAt <= workspace:GetServerTimeNow() then
 					st.active = false
@@ -15449,11 +15574,64 @@ do
 		end
 	end))
 
+	-- Event-Driven Target Lock Recovery: กู้คืนเป้า World Boss ทันทีเมื่อผู้เล่นกด/เปิด UI, กด X ยกเลิกเป้า, หรือเป้าหลุดไปจับลูกสมุน
+	local function scheduleWbRelock(delaySec)
+		if not HUB.Alive or EXEC.env.HuntingTogetherHub_Token ~= MY_TOKEN then return end
+		if not HUB.Config.autoWorldBoss or not HUB.IsWorldBossRoutineActive then return end
+		if not (HUB.IsInWorldBoss and HUB.IsInWorldBoss()) then return end
+		if _wbRelockTask then
+			pcall(task.cancel, _wbRelockTask)
+			_wbRelockTask = nil
+		end
+		_wbRelockTask = task.delay(delaySec or 0.15, function()
+			_wbRelockTask = nil
+			if not HUB.Alive or EXEC.env.HuntingTogetherHub_Token ~= MY_TOKEN then return end
+			if not HUB.Config.autoWorldBoss or not HUB.IsWorldBossRoutineActive then return end
+			if not (HUB.IsInWorldBoss and HUB.IsInWorldBoss()) then return end
+			local wbModel = findWorldBossModel()
+			if wbModel then
+				local ch = LocalPlayer.Character
+				local rt = ch and ch:FindFirstChild("HumanoidRootPart")
+				ensureWorldBossTargetLock(wbModel, rt, true)
+			end
+			if LocalPlayer:GetAttribute("ActionMode") ~= true and not isHomeWarpActive() and not HUB.IsGameAutoActive() and HUB.EnsureGameAutoActive then
+				HUB.EnsureGameAutoActive(2, 0.2, true)
+			end
+		end)
+	end
+
+	local function bindWbCurrentTarget()
+		local ct = LocalPlayer:FindFirstChild("CurrentTarget")
+		if ct and ct:IsA("ObjectValue") and ct ~= _wbCurTargetBound then
+			_wbCurTargetBound = ct
+			HUB:AddConnection(ct.Changed:Connect(function(newVal)
+				if not HUB.Alive or EXEC.env.HuntingTogetherHub_Token ~= MY_TOKEN then return end
+				if not HUB.Config.autoWorldBoss or not HUB.IsWorldBossRoutineActive then return end
+				if not (HUB.IsInWorldBoss and HUB.IsInWorldBoss()) then return end
+				local wbModel = findWorldBossModel()
+				if wbModel and newVal ~= wbModel then
+					scheduleWbRelock(0.15)
+				end
+			end))
+		end
+	end
+
+	bindWbCurrentTarget()
+	HUB:AddConnection(LocalPlayer:GetAttributeChangedSignal("TargetLocked"):Connect(function()
+		if LocalPlayer:GetAttribute("TargetLocked") ~= true then
+			scheduleWbRelock(0.15)
+		end
+	end))
+	HUB:AddConnection(LocalPlayer:GetAttributeChangedSignal("LumiPageOpen"):Connect(function()
+		scheduleWbRelock(0.15)
+	end))
+
 	-- Background Watcher (Retry ผูก Remote + ตรวจจับ World Boss กรณีสคริปต์โหลดกลางคันหรือกลับออกจากดันเจี้ยน + Auto-Close Result UI)
 	task.spawn(function()
 		task.wait(2.5)
 		while HUB.Alive and EXEC.env.HuntingTogetherHub_Token == MY_TOKEN do
 			bindWorldBossRemote()
+			bindWbCurrentTarget()
 			bindWorldBossResultGui(LocalPlayer:FindFirstChild("PlayerGui"))
 			if HUB.Config.autoWorldBoss then
 				closeWorldBossResultUi()
@@ -15641,21 +15819,33 @@ do
 		return nil
 	end
 
+	-- Shared RaycastParams สำหรับ Auto Dodge (ลดการสร้าง RaycastParams.new() ซ้ำหลายร้อยครั้งต่อวินาที)
+	local _sharedDodgeRp = RaycastParams.new()
+	_sharedDodgeRp.FilterType = Enum.RaycastFilterType.Exclude
+	_sharedDodgeRp.RespectCanCollide = true
+	local _sharedDodgeFilter = {}
+	local _cachedLosWalls = nil
+	local _lastLosWallScan = 0
+	local _sharedLosRp = RaycastParams.new()
+	_sharedLosRp.FilterType = Enum.RaycastFilterType.Include
+	_sharedLosRp.RespectCanCollide = true
+
+	local function buildDodgeRayParams(character, bossFxFolder)
+		table.clear(_sharedDodgeFilter)
+		if character then table.insert(_sharedDodgeFilter, character) end
+		local fx = bossFxFolder or workspace:FindFirstChild("LumiBossFx")
+		if fx then table.insert(_sharedDodgeFilter, fx) end
+		_sharedDodgeRp.FilterDescendantsInstances = _sharedDodgeFilter
+		return _sharedDodgeRp
+	end
+
 	-- ตรวจสอบว่าเส้นทางจาก fromPos ไปยัง toPos โล่งและไม่ติดกำแพงหรือสิ่งกีดขวาง
-	local function isPathClear(fromPos, toPos, character)
+	local function isPathClear(fromPos, toPos, character, sharedRp)
 		local delta = toPos - fromPos
 		local dist = delta.Magnitude
 		if dist < 0.3 then return true end
 		local dir = delta.Unit
-
-		local rp = RaycastParams.new()
-		rp.FilterType = Enum.RaycastFilterType.Exclude
-		rp.RespectCanCollide = true
-		local filter = {}
-		if character then table.insert(filter, character) end
-		local bossFxFolder = workspace:FindFirstChild("LumiBossFx")
-		if bossFxFolder then table.insert(filter, bossFxFolder) end
-		rp.FilterDescendantsInstances = filter
+		local rp = sharedRp or buildDodgeRayParams(character)
 
 		local startPos = fromPos + Vector3.new(0, 1.5, 0)
 		local centerHit = workspace:Raycast(startPos, dir * dist, rp)
@@ -15705,15 +15895,8 @@ do
 	end
 
 	-- ตรวจสอบว่าพิกัดเป้าหมายมีพื้นผิวรองรับที่เดินได้ (ไม่ตกเหวหรือหลุดออกนอกแมพ)
-	local function isGroundWalkable(pos, character)
-		local rp = RaycastParams.new()
-		rp.FilterType = Enum.RaycastFilterType.Exclude
-		rp.RespectCanCollide = true
-		local filter = {}
-		if character then table.insert(filter, character) end
-		local bossFxFolder = workspace:FindFirstChild("LumiBossFx")
-		if bossFxFolder then table.insert(filter, bossFxFolder) end
-		rp.FilterDescendantsInstances = filter
+	local function isGroundWalkable(pos, character, sharedRp)
+		local rp = sharedRp or buildDodgeRayParams(character)
 
 		local hit = workspace:Raycast(pos + Vector3.new(0, 3.5, 0), Vector3.new(0, -12.0, 0), rp)
 		if hit and hit.Instance and hit.Instance.CanCollide then
@@ -15743,8 +15926,8 @@ do
 		return true
 	end
 
-	-- ค้นหา Model บอสหรือมอนสเตอร์ที่กำลังสู้อยู่ (อ่านจาก CurrentTarget ของเกมก่อนเสมอ)
-	local function getActiveCombatTarget(charPos)
+	-- ค้นหา Model บอสหรือมอนสเตอร์ที่กำลังสู้อยู่ (อ่านจาก CurrentTarget ของเกมก่อนเสมอ · ใช้ monstersCache ร่วมกันลด GetTagged)
+	local function getActiveCombatTarget(charPos, monstersCache)
 		local curTarget = LocalPlayer:FindFirstChild("CurrentTarget")
 		local target = curTarget and curTarget.Value
 		if target and target.Parent and target:IsA("Model") and target.PrimaryPart then
@@ -15755,7 +15938,8 @@ do
 		end
 		local nearest = nil
 		local nearestDist = 80
-		for _, m in ipairs(CollectionService:GetTagged("Monster")) do
+		local list = monstersCache or CollectionService:GetTagged("Monster")
+		for _, m in ipairs(list) do
 			if m:IsA("Model") and m.Parent and m.PrimaryPart then
 				local hp = tonumber(m:GetAttribute("HP")) or 0
 				if hp > 0 and not m:GetAttribute("AnimDead") then
@@ -15775,7 +15959,7 @@ do
 		local atkRange = tonumber(LocalPlayer:GetAttribute("AttackRange"))
 		if not atkRange or atkRange <= 0 then
 			local myJob = LocalPlayer:GetAttribute("Job") or "Archer"
-			if myJob == "Archer" then
+			if myJob == "Archer" or myJob == "GunSlinger" then
 				atkRange = 34
 			elseif myJob == "Mage" or myJob == "Alchemist" or myJob == "Necromancer" or myJob == "SwordGod" then
 				atkRange = 30
@@ -15800,23 +15984,26 @@ do
 	end
 	HUB.GetPlayerReach = getPlayerCombatReach
 
-	-- ตรวจสอบว่ามีกำแพง DungeonLosWall บังแนวสายตาระหว่างผู้เล่นกับเป้าหมายหรือไม่ (เฉพาะในดันเจี้ยน)
+	-- ตรวจสอบว่ามีกำแพง DungeonLosWall บังแนวสายตาระหว่างผู้เล่นกับเป้าหมายหรือไม่ (เฉพาะในดันเจี้ยน · แคช TTL 3s)
 	local function hasDungeonLos(fromPos, targetPos, character, targetMonster)
 		if not workspace:GetAttribute("DungeonId") then
 			return true
 		end
-		local walls = CollectionService:GetTagged("DungeonLosWall")
-		if not walls or #walls == 0 then
+		local nowClk = os.clock()
+		if not _cachedLosWalls or (nowClk - _lastLosWallScan) > 3.0 then
+			_lastLosWallScan = nowClk
+			_cachedLosWalls = CollectionService:GetTagged("DungeonLosWall")
+			if _cachedLosWalls and #_cachedLosWalls > 0 then
+				_sharedLosRp.FilterDescendantsInstances = _cachedLosWalls
+			end
+		end
+		if not _cachedLosWalls or #_cachedLosWalls == 0 then
 			return true
 		end
-		local rp = RaycastParams.new()
-		rp.FilterType = Enum.RaycastFilterType.Include
-		rp.RespectCanCollide = true
-		rp.FilterDescendantsInstances = walls
 		local origin = fromPos + Vector3.new(0, 1.5, 0)
 		local dest = targetPos + Vector3.new(0, 1.5, 0)
 		local dir = dest - origin
-		local hit = workspace:Raycast(origin, dir, rp)
+		local hit = workspace:Raycast(origin, dir, _sharedLosRp)
 		return hit == nil
 	end
 
@@ -15956,11 +16143,10 @@ do
 			end
 		end
 
-		local bestTier1 = nil
-		local bestTier1Dist = math.huge
-		local bestTier2 = nil
-		local bestTier2Dist = math.huge
-
+		-- คัดกรองทางคณิตศาสตร์ + เรียงตามระยะเดินก่อน แล้วค่อยยิง Raycast พร้อม Early-Break (ลด Raycast >90%)
+		local sharedRp = buildDodgeRayParams(character, workspace:FindFirstChild("LumiBossFx"))
+		local tier1List = {}
+		local tier2List = {}
 		for _, candPt in pairs(candidates) do
 			local inDangerAny = false
 			for _, dz in ipairs(dangerZones) do
@@ -15969,50 +16155,55 @@ do
 					break
 				end
 			end
-
 			if not inDangerAny then
-				local groundOk, groundPos = isGroundWalkable(candPt, character)
-				if groundOk then
-					local validPt = Vector3.new(candPt.X, groundPos.Y, candPt.Z)
-					local walkDist = (Vector3.new(validPt.X, 0, validPt.Z) - Vector3.new(charPos.X, 0, charPos.Z)).Magnitude
-
-					local pathClear = isPathClear(charPos, validPt, character)
-					if pathClear then
-						local segmentSafe = true
-						if not inDanger then
-							segmentSafe = isSegmentSafeFromDanger(charPos, validPt, dangerZones, 0.8)
-						end
-
-						if segmentSafe then
-							local inAttackReach = false
-							if targetPos and maxReach > 0 then
-								local dToTarget = (Vector3.new(validPt.X, 0, validPt.Z) - Vector3.new(targetPos.X, 0, targetPos.Z)).Magnitude
-								if dToTarget <= maxReach and hasDungeonLos(validPt, targetPos, character, targetMonster) then
-									inAttackReach = true
-								end
-							end
-
-							if inAttackReach then
-								if walkDist < bestTier1Dist then
-									bestTier1Dist = walkDist
-									bestTier1 = validPt
-								end
-							else
-								if walkDist < bestTier2Dist then
-									bestTier2Dist = walkDist
-									bestTier2 = validPt
-								end
-							end
-						end
+				local walkDist = Vector3.new(candPt.X - charPos.X, 0, candPt.Z - charPos.Z).Magnitude
+				local inReachMath = false
+				if targetPos and maxReach > 0 then
+					local dToTarget = Vector3.new(candPt.X - targetPos.X, 0, candPt.Z - targetPos.Z).Magnitude
+					if dToTarget <= maxReach then
+						inReachMath = true
 					end
+				end
+				if inReachMath then
+					table.insert(tier1List, { pt = candPt, dist = walkDist })
+				else
+					table.insert(tier2List, { pt = candPt, dist = walkDist })
 				end
 			end
 		end
 
-		if bestTier1 then
-			return bestTier1, nil, badZone, true
-		elseif bestTier2 then
-			return bestTier2, nil, badZone, false
+		local function sortByDist(a, b)
+			return a.dist < b.dist
+		end
+		if #tier1List > 1 then table.sort(tier1List, sortByDist) end
+		if #tier2List > 1 then table.sort(tier2List, sortByDist) end
+
+		local function validateCandidate(candPt, requireLos)
+			local groundOk, groundPos = isGroundWalkable(candPt, character, sharedRp)
+			if not groundOk then return nil end
+			local validPt = Vector3.new(candPt.X, groundPos.Y, candPt.Z)
+			if not isPathClear(charPos, validPt, character, sharedRp) then return nil end
+			if not inDanger and not isSegmentSafeFromDanger(charPos, validPt, dangerZones, 0.8) then
+				return nil
+			end
+			if requireLos and targetPos and not hasDungeonLos(validPt, targetPos, character, targetMonster) then
+				return nil
+			end
+			return validPt
+		end
+
+		for _, entry in ipairs(tier1List) do
+			local okPt = validateCandidate(entry.pt, true)
+			if okPt then
+				return okPt, nil, badZone, true
+			end
+		end
+
+		for _, entry in ipairs(tier2List) do
+			local okPt = validateCandidate(entry.pt, false)
+			if okPt then
+				return okPt, nil, badZone, false
+			end
 		end
 
 		-- Fallback สุดท้าย: ใช้ PathfindingService นำทางหากเส้นตรงทุกมุมมีสิ่งกีดขวาง
@@ -16037,6 +16228,23 @@ do
 
 		return shortestPos or charPos, nil, badZone, false
 	end
+	HUB._findEscapePosition = findEscapePosition
+
+	local dodgeWakeRequested = false
+	local function hookLumiBossFxWake(folder)
+		if not folder or folder:GetAttribute("HT_DodgeWakeHooked") then return end
+		folder:SetAttribute("HT_DodgeWakeHooked", true)
+		HUB:AddConnection(folder.ChildAdded:Connect(function()
+			dodgeWakeRequested = true
+		end))
+	end
+	hookLumiBossFxWake(workspace:FindFirstChild("LumiBossFx"))
+	HUB:AddConnection(workspace.ChildAdded:Connect(function(ch)
+		if ch and ch.Name == "LumiBossFx" then
+			dodgeWakeRequested = true
+			hookLumiBossFxWake(ch)
+		end
+	end))
 
 	if bossFx then
 		HUB:AddConnection(bossFx.OnClientEvent:Connect(function(action, monsterId, skillId, zones, duration)
@@ -16083,6 +16291,7 @@ do
 					monsterId = monsterId,
 					skillId = skillId
 				}
+				dodgeWakeRequested = true
 			elseif action == "hit" or action == "cancel" then
 				activeBossSkills[key] = nil
 				for k, info in pairs(activeBossSkills) do
@@ -16263,8 +16472,26 @@ do
 		end
 		HUB.CleanupDodge = cleanupDodge
 
+		local lastEscapeCalcAt = 0
+		local lastZoneSig = ""
+		local lastLoopHot = false
+		local function buildZoneSig(dZones, sZones)
+			if #dZones == 0 and #sZones == 0 then return "0_0" end
+			local parts = { tostring(#dZones) .. "_" .. tostring(#sZones) }
+			for i = 1, math.min(#dZones, 6) do
+				local z = dZones[i]
+				local p = z.Center or (z.CFrame and z.CFrame.Position)
+				if p then
+					table.insert(parts, string.format("%s:%d,%d", tostring(z.Kind), math.floor(p.X * 0.5), math.floor(p.Z * 0.5)))
+				end
+			end
+			return table.concat(parts, ";")
+		end
+
 		while HUB.Alive and EXEC.env.HuntingTogetherHub_Token == MY_TOKEN do
-			task.wait(0.04)
+			local waitSec = (lastLoopHot or isDodging or dodgeWakeRequested) and 0.04 or 0.16
+			task.wait(waitSec)
+			dodgeWakeRequested = false
 			if not HUB.Alive or EXEC.env.HuntingTogetherHub_Token ~= MY_TOKEN then break end
 
 			local isHomeWarping = (HUB.IsHomeWarpActive and HUB.IsHomeWarpActive()) == true
@@ -16448,31 +16675,35 @@ do
 				end
 
 				-- แหล่งที่ 3: Monster Attributes (Spin Attack วงแดงหมุนตัวรอบตัวมอนสเตอร์ — Throttled 0.4s)
+				local monsterRefreshed = false
 				if now - lastMonsterScan > 0.4 then
 					lastMonsterScan = now
 					cachedMonsters = CollectionService:GetTagged("Monster")
+					monsterRefreshed = true
 				end
-				for _, m in ipairs(cachedMonsters) do
-					if m:IsA("Model") and m.Parent then
-						local pp = m.PrimaryPart
-						if pp and (pp.Position - root.Position).Magnitude <= 45 then
-							local spinUntil = tonumber(m:GetAttribute("SpinUntil")) or 0
-							if m:GetAttribute("SpinShowZone") == true and serverNow < spinUntil then
-								local reach = tonumber(m:GetAttribute("SpinReach")) or 12
-								local alreadyKnown = false
-								for _, dz in ipairs(allDangerZones) do
-									if dz.Center and (dz.Center - pp.Position).Magnitude < 3.0 then
-										alreadyKnown = true
-										break
+				if monsterRefreshed or isDodging or (#allDangerZones > 0) or (#allSafeZones > 0) then
+					for _, m in ipairs(cachedMonsters) do
+						if m:IsA("Model") and m.Parent then
+							local pp = m.PrimaryPart
+							if pp and (pp.Position - root.Position).Magnitude <= 45 then
+								local spinUntil = tonumber(m:GetAttribute("SpinUntil")) or 0
+								if m:GetAttribute("SpinShowZone") == true and serverNow < spinUntil then
+									local reach = tonumber(m:GetAttribute("SpinReach")) or 12
+									local alreadyKnown = false
+									for _, dz in ipairs(allDangerZones) do
+										if dz.Center and (dz.Center - pp.Position).Magnitude < 3.0 then
+											alreadyKnown = true
+											break
+										end
 									end
-								end
-								if not alreadyKnown then
-									table.insert(allDangerZones, {
-										Kind = "circle",
-										Center = pp.Position,
-										Radius = reach,
-										Expiry = now + math.max(0.5, spinUntil - serverNow)
-									})
+									if not alreadyKnown then
+										table.insert(allDangerZones, {
+											Kind = "circle",
+											Center = pp.Position,
+											Radius = reach,
+											Expiry = now + math.max(0.5, spinUntil - serverNow)
+										})
+									end
 								end
 							end
 						end
@@ -16481,17 +16712,26 @@ do
 
 				lastDangerZones = allDangerZones
 				lastSafeZones = allSafeZones
+				lastLoopHot = isDodging or (#allDangerZones > 0) or (#allSafeZones > 0) or (next(activeBossSkills) ~= nil)
 
 				HUB.LastDangerCount = #allDangerZones
 				HUB.LastSafeCount = #allSafeZones
 				HUB.IsDodgingInternal = isDodging
 
+				-- Fast Idle Exit: หากไม่มีโซนอันตราย/โซนเขียวและไม่ได้หลบอยู่ ไม่ต้องสแกน target หรือคำนวณหลบ
+				if not lastLoopHot then
+					lastZoneSig = "0_0"
+					lastEscapeCalcAt = 0
+					return
+				end
+
 				-- =========================================================================
 				-- การควบคุมและหลบหลีก (Attack-Range-Aware Dodge State Machine)
 				-- =========================================================================
 
+				local zoneSig = buildZoneSig(allDangerZones, allSafeZones)
 				local inDanger, badZone = isCharacterInDanger(root.Position, allDangerZones)
-				local target = getActiveCombatTarget(root.Position)
+				local target = getActiveCombatTarget(root.Position, cachedMonsters)
 
 				-- Real-time Stuck Detection: ตรวจจับหากตัวละครติดกำแพง/สิ่งกีดขวางขณะหลบ
 				if isDodging and currentEscapePos then
@@ -16611,13 +16851,35 @@ do
 				-- กรณี 2: ตัวเราอยู่ในโซนแดง (Red Show) -> วิ่งเข้าจุดที่ "ปลอดภัย + โจมตีถึง + วิ่งสั้นสุด" ทันที!
 				elseif (HUB.Config.dodgeRedZones ~= false) and inDanger and badZone then
 					currentSafeZone = nil
-					local escapePos, escapeWps, _, isAttackReachable = findEscapePosition(root.Position, allDangerZones, allSafeZones, char, target)
+					local canReuseEscape = false
+					if currentEscapePos and zoneSig == lastZoneSig and (now - lastEscapeCalcAt < 0.25) then
+						if not isCharacterInDanger(currentEscapePos, allDangerZones) then
+							canReuseEscape = true
+						end
+					end
+
+					local escapePos, escapeWps, isAttackReachable
+					if canReuseEscape then
+						escapePos = currentEscapePos
+						escapeWps = currentEscapeWaypoints
+						isAttackReachable = true
+					else
+						local ePos, eWps, _, eReach = findEscapePosition(root.Position, allDangerZones, allSafeZones, char, target)
+						escapePos = ePos
+						escapeWps = eWps
+						isAttackReachable = eReach
+						lastEscapeCalcAt = now
+						lastZoneSig = zoneSig
+					end
+
 					if escapePos then
 						isDodging = true
 						HUB.Dodging = true
 						currentEscapePos = escapePos
 						currentEscapeWaypoints = escapeWps
-						currentEscapeWpIndex = 1
+						if not canReuseEscape then
+							currentEscapeWpIndex = 1
+						end
 						if not didDodgeCount then
 							HUB.Stats.dodgesPerformed = HUB.Stats.dodgesPerformed + 1
 							didDodgeCount = true
@@ -16921,6 +17183,12 @@ do
 	end
 
 	-- Dedicated Self-Healing Watchdog: ป้องกัน Orphaned BotReviveWalk & Auto Play Desync & Anti-Ragdoll
+	local DISABLED_HUM_STATES = {
+		Enum.HumanoidStateType.Ragdoll,
+		Enum.HumanoidStateType.FallingDown,
+		Enum.HumanoidStateType.PlatformStanding,
+		Enum.HumanoidStateType.Physics,
+	}
 	task.spawn(function()
 		while HUB.Alive and EXEC.env.HuntingTogetherHub_Token == MY_TOKEN do
 			task.wait(1.5)
@@ -16934,24 +17202,18 @@ do
 					end
 				end
 
-				-- 2. Anti-Ragdoll Self-Healing (ป้องกันกรณีตัวเกมพยายามเปิด State กลับมา)
+				-- 2. Anti-Ragdoll Self-Healing (ป้องกันกรณีตัวเกมพยายามเปิด State กลับมา — เรียก SetStateEnabled เฉพาะเมื่อ State หลุด)
 				local char = LocalPlayer.Character
 				local hum = char and char:FindFirstChildOfClass("Humanoid")
 				if hum and hum.Health > 0 then
-					local disabledStates = {
-						Enum.HumanoidStateType.Ragdoll,
-						Enum.HumanoidStateType.FallingDown,
-						Enum.HumanoidStateType.PlatformStanding,
-						Enum.HumanoidStateType.Physics,
-					}
-					for _, st in ipairs(disabledStates) do
-						pcall(hum.SetStateEnabled, hum, st, false)
-					end
 					local curSt = hum:GetState()
 					if curSt == Enum.HumanoidStateType.Ragdoll
 						or curSt == Enum.HumanoidStateType.FallingDown
 						or curSt == Enum.HumanoidStateType.PlatformStanding
 						or curSt == Enum.HumanoidStateType.Physics then
+						for _, st in ipairs(DISABLED_HUM_STATES) do
+							pcall(hum.SetStateEnabled, hum, st, false)
+						end
 						hum:ChangeState(Enum.HumanoidStateType.Running)
 					end
 				end
@@ -17747,8 +18009,12 @@ do
 		end))
 	end
 
+	local lastHbReconcile = 0
 	HUB:AddConnection(RunService.Heartbeat:Connect(function()
 		if not HUB.Alive then return end
+		local nowHb = os.clock()
+		if nowHb - lastHbReconcile < 0.12 then return end
+		lastHbReconcile = nowHb
 		applySpeedBoost(false)
 	end))
 
@@ -17792,14 +18058,27 @@ do
 		return okPulse
 	end
 
-	-- 2. ค้นหาฟังก์ชัน touched ของ AfkRejoinClient เพื่ออ่านและรีเซ็ต Upvalues ในระดับหน่วยความจำ (สแกนเฉพาะฟังก์ชันครั้งเดียว ไม่กวาดตารางทั้ง Heap)
+	-- 2. ค้นหาฟังก์ชัน touched ของ AfkRejoinClient เพื่ออ่านและรีเซ็ต Upvalues ในระดับหน่วยความจำ (ใช้ filtergc ก่อน fallback getgc)
 	local function getAfkClientFunction()
 		if _cachedAfkFn or _afkGcScanned then return _cachedAfkFn end
 		_afkGcScanned = true
-		if type(EXEC.getgc) == "function" and type(EXEC.getinfo) == "function" then
-			pcall(function()
-				for _, obj in ipairs(EXEC.getgc(false)) do
-					if type(obj) == "function" and not (isexecutorclosure and isexecutorclosure(obj)) then
+		if type(EXEC.getinfo) == "function" then
+			local list = nil
+			if type(EXEC.filtergc) == "function" then
+				local okF, res = pcall(EXEC.filtergc, "function", { IgnoreExecutor = true }, false)
+				if okF and type(res) == "table" then
+					list = res
+				end
+			elseif type(EXEC.getgc) == "function" then
+				local okG, res = pcall(EXEC.getgc, false)
+				if okG and type(res) == "table" then
+					list = res
+				end
+			end
+			if type(list) == "table" then
+				local isExecClosure = rawget(EXEC.env, "isexecutorclosure")
+				for _, obj in ipairs(list) do
+					if type(obj) == "function" and not (type(isExecClosure) == "function" and isExecClosure(obj)) then
 						local inf = EXEC.getinfo(obj)
 						if inf and inf.source and inf.source:find("AfkRejoinClient") and inf.linedefined == 22 then
 							_cachedAfkFn = obj
@@ -17807,7 +18086,7 @@ do
 						end
 					end
 				end
-			end)
+			end
 		end
 		return _cachedAfkFn
 	end
@@ -18035,34 +18314,37 @@ do
 		local minD = 350
 		local seen = {}
 
-		-- ลำดับ 1: ค้นหาจาก ProximityPrompt ใน workspace โดยตรง (Ground-Truth ชัดเจนที่สุด เช่น DudPumpkin "Kick" "Demon Skull")
-		for _, obj in ipairs(workspace:GetDescendants()) do
-			if obj:IsA("ProximityPrompt") and obj.Enabled then
-				local objText = obj.ObjectText:lower()
-				local actText = obj.ActionText:lower()
-				local pName = obj.Name:lower()
-				local parName = obj.Parent and obj.Parent.Name:lower() or ""
-				local parParName = (obj.Parent and obj.Parent.Parent) and obj.Parent.Parent.Name:lower() or ""
+		-- ลำดับ 1: ค้นหาจาก ProximityPrompt ใน workspace ด้วย C++ QueryDescendants (ลดแลคแทน GetDescendants)
+		local okQ, prompts = pcall(workspace.QueryDescendants, workspace, "ProximityPrompt")
+		if okQ and type(prompts) == "table" then
+			for _, obj in ipairs(prompts) do
+				if obj:IsA("ProximityPrompt") and obj.Enabled then
+					local objText = obj.ObjectText:lower()
+					local actText = obj.ActionText:lower()
+					local pName = obj.Name:lower()
+					local parName = obj.Parent and obj.Parent.Name:lower() or ""
+					local parParName = (obj.Parent and obj.Parent.Parent) and obj.Parent.Parent.Name:lower() or ""
 
-				local isSkullPrompt = objText:find("skull") or actText:find("kick")
-					or parName:find("skull") or parName:find("pumpkin") or parName:find("demon")
-					or parParName:find("skull") or parParName:find("pumpkin") or parParName:find("demon")
-					or pName:find("skull")
+					local isSkullPrompt = objText:find("skull") or actText:find("kick")
+						or parName:find("skull") or parName:find("pumpkin") or parName:find("demon")
+						or parParName:find("skull") or parParName:find("pumpkin") or parParName:find("demon")
+						or pName:find("skull")
 
-				if isSkullPrompt then
-					local part = obj.Parent
-					local pos = nil
-					if part:IsA("BasePart") then
-						pos = part.Position
-					elseif part:IsA("Model") then
-						pos = part.PrimaryPart and part.PrimaryPart.Position or (part:GetPivot() and part:GetPivot().Position)
-					end
-					if pos then
-						seen[part] = true
-						local dist = (pos - root.Position).Magnitude
-						if dist < minD then
-							minD = dist
-							bestSkull = { instance = part, prompt = obj, position = pos, distance = dist }
+					if isSkullPrompt then
+						local part = obj.Parent
+						local pos = nil
+						if part:IsA("BasePart") then
+							pos = part.Position
+						elseif part:IsA("Model") then
+							pos = part.PrimaryPart and part.PrimaryPart.Position or (part:GetPivot() and part:GetPivot().Position)
+						end
+						if pos then
+							seen[part] = true
+							local dist = (pos - root.Position).Magnitude
+							if dist < minD then
+								minD = dist
+								bestSkull = { instance = part, prompt = obj, position = pos, distance = dist }
+							end
 						end
 					end
 				end
@@ -18670,12 +18952,15 @@ do
 		end
 		local slab = bossDoor:FindFirstChild("Slab")
 		local dPos = slab and slab.Position or Vector3.new(-4101.5, 46, -260)
-		for _, obj in ipairs(workspace:GetDescendants()) do
-			if obj:IsA("ProximityPrompt") and obj.Enabled then
-				local pPart = obj.Parent
-				if pPart and pPart:IsA("BasePart") then
-					if (pPart.Position - dPos).Magnitude <= 25 then
-						return obj
+		local okQ, prompts = pcall(workspace.QueryDescendants, workspace, "ProximityPrompt")
+		if okQ and type(prompts) == "table" then
+			for _, obj in ipairs(prompts) do
+				if obj:IsA("ProximityPrompt") and obj.Enabled then
+					local pPart = obj.Parent
+					if pPart and pPart:IsA("BasePart") then
+						if (pPart.Position - dPos).Magnitude <= 25 then
+							return obj
+						end
 					end
 				end
 			end
