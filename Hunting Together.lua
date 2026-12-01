@@ -1,5 +1,5 @@
 -- =========================================================================
--- Hunting Together Hub (v10.30)
+-- Hunting Together Hub (v10.31)
 -- เกม: 🎃 [HALLOWEEN] Hunting Together (Beta Test) · place 117483759937632
 -- Modules: Character Stats Style GUI · Ground-Truth Farm Automation · Settings
 --
@@ -11,7 +11,7 @@
 --         .workbuddy-ai/memory/Hunting Together_CHANGELOG.md
 -- =========================================================================
 
-local VERSION = "10.30"
+local VERSION = "10.31"
 local HUB_KEY = "HuntingTogetherHub"
 local GUI_NAME = "HuntingTogetherHubGui"
 local CFG_FILE = "HuntingTogether_Config.json"
@@ -1212,12 +1212,9 @@ do
 	end
 end
 
--- Ground-Truth World Boss Arena Checker (ตรวจสอบว่าตัวละครกำลังอยู่ในสนามสู้ World Boss ใด ๆ หรือไม่)
+-- Ground-Truth World Boss Arena Checker (ตรวจสอบว่าตัวละครกำลังอยู่ในสนามสู้ World Boss ใด ๆ หรือไม่ — ยึดพิกัดจริงก่อน Attribute เพื่อกัน InTown Desync)
 function HUB.IsInWorldBoss(probePos)
 	if HUB.IsDungeonPlace and HUB.IsDungeonPlace() then
-		return false
-	end
-	if probePos == nil and LocalPlayer:GetAttribute("InTown") == true then
 		return false
 	end
 	local checkPos = probePos
@@ -1235,11 +1232,15 @@ function HUB.IsInWorldBoss(probePos)
 				return true, arena
 			end
 		end
-		if probePos == nil and LocalPlayer:GetAttribute("InWorldBoss") == true then
+		return false
+	end
+	if probePos == nil then
+		if LocalPlayer:GetAttribute("InTown") == true then
 			return false
 		end
-	elseif probePos == nil and LocalPlayer:GetAttribute("InWorldBoss") == true then
-		return true, nil
+		if LocalPlayer:GetAttribute("InWorldBoss") == true then
+			return true, nil
+		end
 	end
 	return false
 end
@@ -13392,6 +13393,7 @@ do
 						if nextBossAfterKill then
 							targetBoss = nextBossAfterKill
 							HUB.CurrentTargetBoss = targetBoss.key
+							task.wait(0.1)
 							continue
 						else
 							targetBoss = nil
@@ -13736,6 +13738,7 @@ do
 					end
 					targetBoss = nextBoss
 					HUB.CurrentTargetBoss = targetBoss.key
+					task.wait(0.1)
 				else
 					if HUB.UI.BossStatusLabel then
 						HUB.UI.BossStatusLabel.Text = "สถานะ: ไม่มีบอสอื่นที่พร้อมล่า — กำลังเดินทางกลับจุดเดิม..."
@@ -13903,6 +13906,7 @@ do
 	-- 9.30 Self-Healing Watchdog (ทุก 5 วินาที): ตรวจจับและปลดล็อค Flag / Routine ที่ค้างเกินเวลาแบบอัตโนมัติ
 	task.spawn(function()
 		local _stuckBossCount = 0
+		local _stuckWbIdleCount = 0
 		while HUB.Alive and EXEC.env.HuntingTogetherHub_Token == MY_TOKEN do
 			task.wait(5.0)
 			local now = os.clock()
@@ -13932,6 +13936,18 @@ do
 				end
 			else
 				HUB.SellRoutineStartTime = nil
+			end
+
+			-- 2.5 World Boss Routine Watchdog: หาก flag ค้างทั้งที่อยู่นอกสนามและกิจกรรมจบแล้วเกิน 30 วินาที ให้ปลดล็อคอัตโนมัติ
+			if HUB.IsWorldBossRoutineActive and not HUB.IsInWorldBoss() and not (HUB.IsWorldBossEventActive and HUB.IsWorldBossEventActive()) then
+				_stuckWbIdleCount = _stuckWbIdleCount + 1
+				if _stuckWbIdleCount >= 6 then
+					_stuckWbIdleCount = 0
+					warn("[Hunting Together Hub] Watchdog: Auto World Boss flag ค้างนอกกิจกรรมเกิน 30s — ปลดล็อคสถานะอัตโนมัติ")
+					if HUB.CancelAutoWorldBossRoutine then pcall(HUB.CancelAutoWorldBossRoutine, false) end
+				end
+			else
+				_stuckWbIdleCount = 0
 			end
 
 			-- 3. Monster Zone Idle & Stranded Origin Self-Healing
@@ -15292,6 +15308,7 @@ do
 
 		local okRun, errRun = pcall(function()
 			while not shouldAbort() and (HUB.IsWorldBossEventActive and HUB.IsWorldBossEventActive()) do
+				local loopYielded = false
 				local char = LocalPlayer.Character
 				local root = char and char:FindFirstChild("HumanoidRootPart")
 				local hum = char and char:FindFirstChildOfClass("Humanoid")
@@ -15301,6 +15318,7 @@ do
 					attemptedNoticeThisLife = true
 					setWbStatus("สถานะ: ตัวละครตาย — รอเกิดใหม่ในเมืองเพื่อกลับไปตี World Boss ต่อ...")
 					task.wait(0.05)
+					loopYielded = true
 				elseif HUB.IsInWorldBoss() then
 					st.active = true
 					attemptedNoticeThisLife = true
@@ -15311,6 +15329,7 @@ do
 						while HUB.IsInWorldBoss() and (os.clock() - leaveWait < WB_RETURN_DELAY + 5.0) and not shouldAbort() do
 							closeWorldBossResultUi()
 							task.wait(0.3)
+							loopYielded = true
 						end
 						if HUB.IsInWorldBoss() and not shouldAbort() then
 							local wbRemote = getWorldBossRemote()
@@ -15320,11 +15339,15 @@ do
 								end)
 							end
 							task.wait(1.0)
+							loopYielded = true
 						end
 						if not HUB.IsInWorldBoss() then
 							st.active = false
 							st.bossName = ""
 							break
+						elseif not loopYielded then
+							task.wait(0.25)
+							loopYielded = true
 						end
 					else
 						local wbModel = findWorldBossModel()
@@ -15351,6 +15374,7 @@ do
 							closeWorldBossResultUi()
 							setWbStatus("สถานะ: World Boss ตายแล้ว — รอสรุปผลและออกจากสนาม...")
 							task.wait(0.4)
+							loopYielded = true
 						else
 							local _, coatReason, coatItemId, winElem = tryApplyWorldBossElementCoat(wbModel)
 							local coatHint = ""
@@ -15369,6 +15393,7 @@ do
 								HUB.EnsureGameAutoActive(4, 0.25, true)
 							end
 							task.wait(0.25)
+							loopYielded = true
 						end
 					end
 				else
@@ -15395,10 +15420,20 @@ do
 							break
 						elseif portalRes == "retry_fast" then
 							task.wait(0.05)
+							loopYielded = true
 						elseif portalRes == "retry" then
 							task.wait(0.25)
+							loopYielded = true
+						else
+							task.wait(0.08)
+							loopYielded = true
 						end
 					end
+				end
+
+				-- Ironclad Yield Guard: ป้องกัน 0-yield loop ทุกกรณี (เช่น entered/dead/desync)
+				if not loopYielded then
+					task.wait(0.08)
 				end
 			end
 		end)
@@ -15410,6 +15445,11 @@ do
 		if _wbRunSerial == myRunId then
 			_isWbRoutine = false
 			HUB.IsWorldBossRoutineActive = false
+			if _wbRelockTask then
+				pcall(task.cancel, _wbRelockTask)
+				_wbRelockTask = nil
+			end
+			_cachedWbModel = nil
 			st.active = false
 			st.phase = "idle"
 			st.bossDefeatedAt = 0
@@ -15456,6 +15496,11 @@ do
 		_cancelWbRoutine = true
 		_isWbRoutine = false
 		HUB.IsWorldBossRoutineActive = false
+		if _wbRelockTask then
+			pcall(task.cancel, _wbRelockTask)
+			_wbRelockTask = nil
+		end
+		_cachedWbModel = nil
 		if HUB.CancelNavigation then
 			pcall(HUB.CancelNavigation)
 		end
@@ -18804,9 +18849,11 @@ do
 			local bestDist, bestAt = math.huge, os.clock()
 			local nextRecheck = os.clock() + BRAZIER_CLAIM_RECHECK
 			local yielded = false
+			local innerRan = false
 
 			while HUB.Alive and HUB.Config.autoPlayDungeon and prompt.Parent and prompt.Enabled and os.clock() < deadline do
 				RunService.Heartbeat:Wait()
+				innerRan = true
 				if hum.Health <= 0 then break end
 
 				-- กันไม่ให้ Auto Play ดึงตัวละครไปหาเป้าหมายที่อยู่ไกลระหว่างวิ่งจุดเทียน
@@ -18868,6 +18915,9 @@ do
 			end
 			if HUB.UI and HUB.UI.DungeonStatusLabel then
 				HUB.UI.DungeonStatusLabel.Text = string.format("สถานะ: จุดเทียนบอส %d/%d (%s) 🕯️", lit, total, orderTxt)
+			end
+			if not innerRan then
+				task.wait(0.05)
 			end
 		end
 
