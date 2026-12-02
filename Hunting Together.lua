@@ -1,5 +1,5 @@
 -- =========================================================================
--- Hunting Together Hub (v10.33)
+-- Hunting Together Hub (v10.34)
 -- เกม: 🎃 [HALLOWEEN] Hunting Together (Beta Test) · place 117483759937632
 -- Modules: Character Stats Style GUI · Ground-Truth Farm Automation · Settings
 --
@@ -11,7 +11,7 @@
 --         .workbuddy-ai/memory/Hunting Together_CHANGELOG.md
 -- =========================================================================
 
-local VERSION = "10.33"
+local VERSION = "10.34"
 local HUB_KEY = "HuntingTogetherHub"
 local GUI_NAME = "HuntingTogetherHubGui"
 local CFG_FILE = "HuntingTogether_Config.json"
@@ -3262,6 +3262,36 @@ do
 	end
 	ItemTier.UpdatePopupBadge = updatePopupBadge
 
+	local EQUIP_SLOT_DEFS = {
+		{ slotName = "Slot_RightHand", equipKey = "RightHand", useWeaponId = true },
+		{ slotName = "Slot_HeadTop", equipKey = "HeadTop" },
+		{ slotName = "Slot_HeadMid", equipKey = "HeadMid" },
+		{ slotName = "Slot_Body", equipKey = "Body" },
+		{ slotName = "Slot_Garment", equipKey = "Garment" },
+		{ slotName = "Slot_Shoes", equipKey = "Shoes" },
+		{ slotName = "Slot_Acc1", equipKey = "Acc1" },
+		{ slotName = "Slot_Acc2", equipKey = "Acc2" },
+	}
+
+	local function resolveEquippedSlotRef(slotDef, equipJson, weaponId)
+		if slotDef.useWeaponId then
+			if type(weaponId) == "string" and weaponId ~= "" then
+				return weaponId
+			end
+			if type(equipJson) == "table" and type(equipJson.RightHand) == "string" and equipJson.RightHand ~= "" then
+				return equipJson.RightHand
+			end
+			return nil
+		end
+		if type(equipJson) == "table" then
+			local v = equipJson[slotDef.equipKey]
+			if type(v) == "string" and v ~= "" then
+				return v
+			end
+		end
+		return nil
+	end
+
 	function ItemTier.UpdateBadges()
 		if not HUB.Alive or EXEC.env.HuntingTogetherHub_Token ~= MY_TOKEN then return end
 		if not HUB.Config.itemTierBadges then
@@ -3306,16 +3336,6 @@ do
 			if not okEquip or type(equipJson) ~= "table" then equipJson = {} end
 
 			local weaponId = LocalPlayer:GetAttribute("WeaponId")
-			local slotMapping = {
-				Slot_RightHand = (type(weaponId) == "string" and weaponId ~= "" and weaponId) or equipJson.RightHand,
-				Slot_HeadTop = equipJson.HeadTop,
-				Slot_HeadMid = equipJson.HeadMid,
-				Slot_Body = equipJson.Body,
-				Slot_Garment = equipJson.Garment,
-				Slot_Shoes = equipJson.Shoes,
-				Slot_Acc1 = equipJson.Acc1,
-				Slot_Acc2 = equipJson.Acc2,
-			}
 
 			-- Persistent Overlay Container: อยู่เหนือ slotBtn และไม่ถูก LumiPage.Clear() ลบทิ้ง (ป้องกันซ้อนทับ)
 			local overlay = nil
@@ -3343,13 +3363,21 @@ do
 				overlay.Visible = true
 			end
 
-			for slotName, ref in pairs(slotMapping) do
+			local activeOverlayBadges = {}
+			for _, slotDef in ipairs(EQUIP_SLOT_DEFS) do
+				local slotName = slotDef.slotName
+				local ref = resolveEquippedSlotRef(slotDef, equipJson, weaponId)
 				local slotBtn = bagScreen:FindFirstChild(slotName)
 				local badgeName = "EquipTierBadge_" .. slotName
 				local starBadgeName = "EquipStarBadge_" .. slotName
-				local eval = ref and ItemTier.Cache[ref]
+				local eval = nil
+				if ref then
+					eval = ItemTier.Cache[ref]
+				end
 
 				if eval and slotBtn and slotBtn:IsA("GuiObject") and slotBtn.Visible then
+					activeOverlayBadges[badgeName] = true
+					activeOverlayBadges[starBadgeName] = true
 					local slotRightScale = slotBtn.Position.X.Scale + slotBtn.Size.X.Scale
 					local slotRightOffset = slotBtn.Position.X.Offset + slotBtn.Size.X.Offset
 					local slotTopScale = slotBtn.Position.Y.Scale
@@ -3390,6 +3418,14 @@ do
 					local gameCount = slotBtn and slotBtn:FindFirstChild("Count", true)
 					if gameCount and gameCount:IsA("TextLabel") and not gameCount.Visible then
 						gameCount.Visible = true
+					end
+				end
+			end
+
+			for _, child in ipairs(overlay:GetChildren()) do
+				if child:IsA("GuiObject") and child.Visible and (child.Name:match("^EquipTierBadge_") or child.Name:match("^EquipStarBadge_")) then
+					if not activeOverlayBadges[child.Name] then
+						child.Visible = false
 					end
 				end
 			end
@@ -3877,9 +3913,8 @@ do
 				end
 			end))
 
-			local equipSlots = { "Slot_RightHand", "Slot_HeadTop", "Slot_HeadMid", "Slot_Body", "Slot_Garment", "Slot_Shoes", "Slot_Acc1", "Slot_Acc2" }
-			for _, slotName in ipairs(equipSlots) do
-				local slotBtn = bagScreen:FindFirstChild(slotName)
+			for _, slotDef in ipairs(EQUIP_SLOT_DEFS) do
+				local slotBtn = bagScreen:FindFirstChild(slotDef.slotName)
 				if slotBtn and slotBtn:IsA("TextButton") and not slotBtn:GetAttribute("TierClickHooked") then
 					slotBtn:SetAttribute("TierClickHooked", true)
 					HUB:AddConnection(slotBtn.MouseButton1Click:Connect(function()
@@ -3887,8 +3922,7 @@ do
 						local equipJsonStr = LocalPlayer:GetAttribute("EquipJson") or "{}"
 						local okEquip, equipJson = pcall(HttpService.JSONDecode, HttpService, equipJsonStr)
 						if okEquip and type(equipJson) == "table" then
-							local slotKey = slotName:gsub("^Slot_", "")
-							local r = (slotKey == "RightHand" and (LocalPlayer:GetAttribute("WeaponId") or equipJson.RightHand)) or equipJson[slotKey]
+							local r = resolveEquippedSlotRef(slotDef, equipJson, LocalPlayer:GetAttribute("WeaponId"))
 							if r then
 								ItemTier.SelectedRef = r
 								task.defer(function()
