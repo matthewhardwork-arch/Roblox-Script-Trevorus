@@ -1,5 +1,5 @@
 -- =========================================================================
--- Hunting Together Hub (v10.34)
+-- Hunting Together Hub (v10.35)
 -- เกม: 🎃 [HALLOWEEN] Hunting Together (Beta Test) · place 117483759937632
 -- Modules: Character Stats Style GUI · Ground-Truth Farm Automation · Settings
 --
@@ -11,7 +11,7 @@
 --         .workbuddy-ai/memory/Hunting Together_CHANGELOG.md
 -- =========================================================================
 
-local VERSION = "10.34"
+local VERSION = "10.35"
 local HUB_KEY = "HuntingTogetherHub"
 local GUI_NAME = "HuntingTogetherHubGui"
 local CFG_FILE = "HuntingTogether_Config.json"
@@ -490,6 +490,7 @@ local HUB = {
 		maxLootBoxMiniboss = 1,
 		bossPreSpawnThreshold = 15,
 		iconPos = { ScaleX = 0, OffsetX = 346, ScaleY = 0, OffsetY = 10 },
+		fpsBoost = false,
 	},
 	Stats = {
 		afkCount = 0,
@@ -506,6 +507,7 @@ local HUB = {
 		dungeonKeysBought = 0,
 		worldBossesJoined = 0,
 		worldBossKills = 0,
+		leakPrunedCount = 0,
 	},
 }
 
@@ -574,6 +576,9 @@ function HUB.Unload(self, isShuttingDown, isReloading)
 		if self.AutoLockCleanup then
 			pcall(self.AutoLockCleanup)
 		end
+		if self.CleanupItemTierCellConns then
+			pcall(self.CleanupItemTierCellConns)
+		end
 		if self.CancelAutoSellRoutine then
 			pcall(self.CancelAutoSellRoutine)
 		end
@@ -592,6 +597,9 @@ function HUB.Unload(self, isShuttingDown, isReloading)
 			LocalPlayer:SetAttribute("BotReviveWalk", nil)
 			if self.RestoreSpeedOnUnload then
 				pcall(self.RestoreSpeedOnUnload)
+			end
+			if self.RestoreFpsBoostOnUnload then
+				pcall(self.RestoreFpsBoostOnUnload)
 			end
 			local char = LocalPlayer.Character
 			if char then
@@ -2028,6 +2036,7 @@ local function saveConfig()
 		savedAt = os.date("%Y-%m-%d %H:%M:%S"),
 		antiAfk = HUB.Config.antiAfk,
 		autoRejoin = HUB.Config.autoRejoin,
+		fpsBoost = (HUB.Config.fpsBoost == true),
 		autoSave = HUB.Config.autoSave,
 		autoOpenBox = HUB.Config.autoOpenBox,
 		autoClaim = HUB.Config.autoClaim,
@@ -2099,6 +2108,7 @@ local function loadConfig()
 			if decOk and type(data) == "table" then
 				if data.antiAfk ~= nil then HUB.Config.antiAfk = data.antiAfk end
 				if data.autoRejoin ~= nil then HUB.Config.autoRejoin = data.autoRejoin end
+				if data.fpsBoost ~= nil then HUB.Config.fpsBoost = (data.fpsBoost == true) end
 				if data.autoSave ~= nil then HUB.Config.autoSave = data.autoSave end
 				if data.autoOpenBox ~= nil then HUB.Config.autoOpenBox = data.autoOpenBox end
 				if data.autoClaim ~= nil then HUB.Config.autoClaim = data.autoClaim end
@@ -2301,6 +2311,32 @@ local function getPrivateAttr(attrName)
 	return LocalPlayer:GetAttribute(attrName)
 end
 HUB.GetPrivateAttr = getPrivateAttr
+
+-- Shared Memoized JSON Decode Cache (ถอดรหัส 1 ครั้งต่อการเปลี่ยนจริง ใช้ร่วมกันทั้ง ItemTier / AutoLock / Salvage / Sell)
+do
+	local _jsonDecodeCache = {}
+	function HUB.GetDecodedAttrJson(attrName, usePrivate)
+		local raw = nil
+		if usePrivate ~= false then
+			raw = getPrivateAttr(attrName)
+		else
+			raw = LocalPlayer:GetAttribute(attrName)
+		end
+		if type(raw) ~= "string" or raw == "" then
+			return nil, "{}"
+		end
+		local entry = _jsonDecodeCache[attrName]
+		if entry and entry.raw == raw then
+			return entry.decoded, raw
+		end
+		local ok, decoded = pcall(HttpService.JSONDecode, HttpService, raw)
+		if ok and type(decoded) == "table" then
+			_jsonDecodeCache[attrName] = { raw = raw, decoded = decoded }
+			return decoded, raw
+		end
+		return nil, raw
+	end
+end
 
 -- ===== 6.5 ระบบ Item Tier Ranking Engine, Central Registry & Zero-Flicker Reactive Overlay (v5.3) =====
 do
@@ -2704,15 +2740,16 @@ do
 	end
 
 	function ItemTier.RefreshCache(forceFull)
-		local gearJsonStr = getPrivateAttr("GearJson") or "{}"
-		local okDecode, gearJson = pcall(HttpService.JSONDecode, HttpService, gearJsonStr)
-		if not okDecode or type(gearJson) ~= "table" then
+		local gearJson = HUB.GetDecodedAttrJson("GearJson", true)
+		if type(gearJson) ~= "table" then
 			gearJson = {}
 		end
 
-		local storageJsonStr = getPrivateAttr("StorageGearJson") or "{}"
-		local okStorage, storageJson = pcall(HttpService.JSONDecode, HttpService, storageJsonStr)
-		local storageG = (okStorage and type(storageJson) == "table" and type(storageJson.G) == "table") and storageJson.G or nil
+		local storageJson = HUB.GetDecodedAttrJson("StorageGearJson", true)
+		local storageG = nil
+		if type(storageJson) == "table" and type(storageJson.G) == "table" then
+			storageG = storageJson.G
+		end
 
 		if not next(gearJson) and not (storageG and next(storageG)) then
 			table.clear(ItemTier.Registry)
@@ -3012,6 +3049,55 @@ do
 		purgeAllTierBadgesAndHooks(false, true)
 	end
 
+	local _dynamicCellConns = setmetatable({}, { __mode = "k" })
+	local function bindDynamicCellClick(btn, callback)
+		if not btn or not btn:IsA("GuiButton") then return end
+		local prevConn = _dynamicCellConns[btn]
+		if prevConn then
+			pcall(function() prevConn:Disconnect() end)
+			_dynamicCellConns[btn] = nil
+		end
+		local conn = btn.MouseButton1Click:Connect(callback)
+		_dynamicCellConns[btn] = conn
+		if btn.Destroying then
+			btn.Destroying:Once(function()
+				local cur = _dynamicCellConns[btn]
+				if cur == conn then
+					_dynamicCellConns[btn] = nil
+				end
+				pcall(function() conn:Disconnect() end)
+			end)
+		end
+	end
+	function HUB.CleanupItemTierCellConns()
+		for btn, conn in pairs(_dynamicCellConns) do
+			pcall(function() conn:Disconnect() end)
+			_dynamicCellConns[btn] = nil
+		end
+	end
+
+	local function hideCellBadgesInPlace(container)
+		if not container then return end
+		local keptTier, keptStar = false, false
+		for _, child in ipairs(container:GetChildren()) do
+			if child.Name == "TierBadge" then
+				if not keptTier then
+					keptTier = true
+					if child:IsA("GuiObject") and child.Visible then child.Visible = false end
+				else
+					pcall(child.Destroy, child)
+				end
+			elseif child.Name == "StarBadge" then
+				if not keptStar then
+					keptStar = true
+					if child:IsA("GuiObject") and child.Visible then child.Visible = false end
+				else
+					pcall(child.Destroy, child)
+				end
+			end
+		end
+	end
+
 	local function applyCellBadge(cell, ref)
 		if not isTierActive() then return end
 		if not cell or not cell:IsA("GuiObject") then return end
@@ -3035,11 +3121,7 @@ do
 				end
 			end
 		else
-			for _, child in ipairs(cell:GetChildren()) do
-				if child.Name == "TierBadge" or child.Name == "StarBadge" then
-					pcall(child.Destroy, child)
-				end
-			end
+			hideCellBadgesInPlace(cell)
 			local itemCount = cell:FindFirstChild("ItemCount")
 			if itemCount and itemCount:IsA("TextLabel") then
 				itemCount.Position = UDim2.new(1, -67, 0, 1)
@@ -3460,14 +3542,7 @@ do
 								createOrUpdateBadge(card, ref, eval, UDim2.fromOffset(32, 22), UDim2.new(1, -6, 0, 6), Vector2.new(1, 0))
 								createOrUpdateStarBadge(card, ref, eval, UDim2.fromOffset(20, 20), UDim2.new(1, -12, 0, 31), Vector2.new(1, 0))
 							else
-								local badge = card:FindFirstChild("TierBadge")
-								if badge then
-									pcall(badge.Destroy, badge)
-								end
-								local star = card:FindFirstChild("StarBadge")
-								if star then
-									pcall(star.Destroy, star)
-								end
+								hideCellBadgesInPlace(card)
 							end
 						end
 					end
@@ -3515,16 +3590,16 @@ do
 							end
 						end
 
-						-- ดักฟังคลิกเปลี่ยนไอเทมเพื่ออัปเดตป้ายรายละเอียดทันที 0ms
+						-- ดักฟังคลิกเปลี่ยนไอเทมเพื่ออัปเดตป้ายรายละเอียดทันที 0ms (เก็บใน weak-key _dynamicCellConns กัน connection leak)
 						if not rowBtn:GetAttribute("TierRerollClicked") then
 							rowBtn:SetAttribute("TierRerollClicked", true)
-							HUB:AddConnection(rowBtn.MouseButton1Click:Connect(function()
+							bindDynamicCellClick(rowBtn, function()
 								task.defer(function()
 									if HUB.Alive and HUB.Config.itemTierBadges then
 										ItemTier.UpdateBadges()
 									end
 								end)
-							end))
+							end)
 						end
 
 						local eval = ref and ItemTier.Registry[ref]
@@ -3533,10 +3608,7 @@ do
 							createOrUpdateBadge(itemSlot, ref, eval, UDim2.fromOffset(24, 17), UDim2.new(1, -2, 0, 2), Vector2.new(1, 0))
 							createOrUpdateStarBadge(itemSlot, ref, eval, UDim2.fromOffset(18, 18), UDim2.new(1, -5, 0, 21), Vector2.new(1, 0))
 						elseif itemSlot then
-							local b = itemSlot:FindFirstChild("TierBadge")
-							if b then pcall(b.Destroy, b) end
-							local s = itemSlot:FindFirstChild("StarBadge")
-							if s then pcall(s.Destroy, s) end
+							hideCellBadgesInPlace(itemSlot)
 						end
 					end
 				end
@@ -3723,10 +3795,7 @@ do
 								createOrUpdateBadge(cell, ref, eval, UDim2.fromOffset(24, 17), UDim2.new(1, -2, 0, 2), Vector2.new(1, 0))
 								createOrUpdateStarBadge(cell, ref, eval, UDim2.fromOffset(18, 18), UDim2.new(1, -5, 0, 21), Vector2.new(1, 0))
 							else
-								local b = cell:FindFirstChild("TierBadge")
-								if b then pcall(b.Destroy, b) end
-								local s = cell:FindFirstChild("StarBadge")
-								if s then pcall(s.Destroy, s) end
+								hideCellBadgesInPlace(cell)
 							end
 						end
 					end
@@ -3844,10 +3913,10 @@ do
 					end
 				end
 
-				-- คลิกที่ Cell: จำ SelectedRef และอัปเดต ItemPopup Badge ทันที 0ms (ตัด ChildAdded 240 ตัวออกเพื่อลดภาระ C++ Destructor ตอนออกเกม)
+				-- คลิกที่ Cell: จำ SelectedRef และอัปเดต ItemPopup Badge ทันที 0ms (เก็บใน weak-key _dynamicCellConns กัน connection leak)
 				if child:IsA("TextButton") and not child:GetAttribute("TierClickHooked") then
 					child:SetAttribute("TierClickHooked", true)
-					HUB:AddConnection(child.MouseButton1Click:Connect(function()
+					bindDynamicCellClick(child, function()
 						if not isTierActive() then return end
 						local invNow = getInvTable()
 						local r = invNow and invNow.cellOf and invNow.cellOf[child]
@@ -3857,7 +3926,7 @@ do
 								updatePopupBadge(r)
 							end)
 						end
-					end))
+					end)
 				end
 			end
 
@@ -9505,6 +9574,34 @@ do
 		HUB.UI.SpeedBoostStatusLabel = speedBoostStatus
 		updateSpeedBoostLabel(speedBoostStatus)
 
+	local _, fpsBoostStatusLabel = createCard(
+		scrollSettings,
+		"🚀 FPS Boost & Anti-Leak (แก้เกมแลค/แรมรั่ว)",
+		"ตัดวงจร UiThemeClient รั่วบน UI ชั่วคราว + ปิด LootFly/ลดเอฟเฟกต์ (ปิดเพื่อคืนค่าเดิม)",
+		HUB.Config.fpsBoost == true,
+		function(enabled, label)
+			HUB.Config.fpsBoost = (enabled == true)
+			if HUB.SetFpsBoost then
+				HUB.SetFpsBoost(enabled == true)
+			else
+				if enabled then
+					label.Text = "สถานะ: เปิดใช้งาน"
+				else
+					label.Text = "สถานะ: ปิดใช้งาน"
+				end
+			end
+			if HUB.Config.autoSave then
+				saveConfig()
+			end
+		end
+	)
+	HUB.UI.FpsBoostStatusLabel = fpsBoostStatusLabel
+	if HUB.Config.fpsBoost == true then
+		fpsBoostStatusLabel.Text = "สถานะ: เปิดใช้งาน · กำลังเริ่มต้น..."
+	else
+		fpsBoostStatusLabel.Text = "สถานะ: ปิดใช้งาน"
+	end
+
 	local _, saveStatusLabel = createCard(
 		scrollSettings,
 		"Auto Save (บันทึกค่าลงไฟล์ JSON)",
@@ -12523,11 +12620,9 @@ do
 
 	local function runAutoLockCheck()
 		if not HUB.Alive or not HUB.Config.autoLock or EXEC.env.HuntingTogetherHub_Token ~= MY_TOKEN then return false, 0 end
-		local rawGear = (HUB.GetPrivateAttr and HUB.GetPrivateAttr("GearJson")) or LocalPlayer:GetAttribute("GearJson") or "{}"
-		local rawLocks = (HUB.GetPrivateAttr and HUB.GetPrivateAttr("LocksJson")) or LocalPlayer:GetAttribute("LocksJson") or "{}"
-		local ok1, gearJson = pcall(HttpService.JSONDecode, HttpService, rawGear)
-		local ok2, locksJson = pcall(HttpService.JSONDecode, HttpService, rawLocks)
-		if not ok1 or not ok2 or type(gearJson) ~= "table" or type(locksJson) ~= "table" then return false, 0 end
+		local gearJson = HUB.GetDecodedAttrJson("GearJson", true)
+		local locksJson, rawLocks = HUB.GetDecodedAttrJson("LocksJson", true)
+		if type(gearJson) ~= "table" or type(locksJson) ~= "table" then return false, 0 end
 
 		local wantTiers = HUB.Config.autoLockTiers or {}
 		local wantStars = HUB.Config.autoLockStars or {}
@@ -12703,14 +12798,11 @@ do
 			end
 
 			-- 2. ดึงข้อมูลกระเป๋าและไอเทมปัจจุบัน
-			local rawGear = getPrivateAttr("GearJson") or "{}"
-			local rawLocks = getPrivateAttr("LocksJson") or "{}"
-			local rawEquip = getPrivateAttr("EquipJson") or "{}"
-			local ok1, gearJson = pcall(HttpService.JSONDecode, HttpService, rawGear)
-			local ok2, locksJson = pcall(HttpService.JSONDecode, HttpService, rawLocks)
-			local ok3, equipJson = pcall(HttpService.JSONDecode, HttpService, rawEquip)
+			local gearJson = HUB.GetDecodedAttrJson("GearJson", true)
+			local locksJson = HUB.GetDecodedAttrJson("LocksJson", true)
+			local equipJson = HUB.GetDecodedAttrJson("EquipJson", true)
 
-			if not (ok1 and ok2 and type(gearJson) == "table" and type(locksJson) == "table") then
+			if type(gearJson) ~= "table" or type(locksJson) ~= "table" then
 				return
 			end
 
@@ -12719,7 +12811,7 @@ do
 			if type(wepId) == "string" and wepId ~= "" then
 				equippedSet[wepId] = true
 			end
-			if ok3 and type(equipJson) == "table" then
+			if type(equipJson) == "table" then
 				for _, eqId in pairs(equipJson) do
 					if type(eqId) == "string" and eqId ~= "" then
 						equippedSet[eqId] = true
@@ -13049,19 +13141,16 @@ do
 				end
 
 				-- ขายอุปกรณ์ทั้งหมดที่ไม่ได้ล็อคและไม่ได้สวมใส่ (ข้ามหน้าต่างกดค้าง ValuableConfirm ของ Client ได้โดยตรง 100%)
-				local rawGear = getPrivateAttr("GearJson") or "{}"
-				local rawLocks = getPrivateAttr("LocksJson") or "{}"
-				local rawEquip = getPrivateAttr("EquipJson") or "{}"
-				local ok1, gearJson = pcall(HttpService.JSONDecode, HttpService, rawGear)
-				local ok2, locksJson = pcall(HttpService.JSONDecode, HttpService, rawLocks)
-				local ok3, equipJson = pcall(HttpService.JSONDecode, HttpService, rawEquip)
-				if ok1 and ok2 and type(gearJson) == "table" and type(locksJson) == "table" then
+				local gearJson = HUB.GetDecodedAttrJson("GearJson", true)
+				local locksJson = HUB.GetDecodedAttrJson("LocksJson", true)
+				local equipJson = HUB.GetDecodedAttrJson("EquipJson", true)
+				if type(gearJson) == "table" and type(locksJson) == "table" then
 					local equippedSet = {}
 					local wepId = LocalPlayer:GetAttribute("WeaponId")
 					if type(wepId) == "string" and wepId ~= "" then
 						equippedSet[wepId] = true
 					end
-					if ok3 and type(equipJson) == "table" then
+					if type(equipJson) == "table" then
 						for _, eqId in pairs(equipJson) do
 							if type(eqId) == "string" and eqId ~= "" then
 								equippedSet[eqId] = true
@@ -18479,6 +18568,295 @@ do
 
 	-- ปิด Connection อื่นทันทีตั้งแต่ตอนเริ่ม
 	task.defer(disableExternalIdledConnections)
+end
+
+-- ===== 10.1 FPS Boost & Anti-Leak Engine (แก้เกมแลค/แรมรั่วจาก UiThemeClient & LumiLootFly) =====
+do
+	local StatsService = game:GetService("Stats")
+	local TRANSIENT_THEME_GUIS = { "LumiLootFly", "LumiNotice", "LumiRareDrop" }
+
+	local _savedOptAttrs = nil
+	local _savedLootFlyEnabled = nil
+	local _disabledThemeConns = {}
+	local _disabledThemeConnSet = {}
+	local _cachedThemeTables = nil
+	local _themeScanAttempted = false
+	local _pruningTheme = false
+
+	local function getFnSource(fn)
+		if type(fn) ~= "function" then return "" end
+		if debug and debug.info then
+			local ok, src = pcall(debug.info, fn, "s")
+			if ok and type(src) == "string" then
+				return src
+			end
+		end
+		if type(EXEC.getinfo) == "function" then
+			local ok, inf = pcall(EXEC.getinfo, fn)
+			if ok and type(inf) == "table" and type(inf.source) == "string" then
+				return inf.source
+			end
+		end
+		return ""
+	end
+
+	local function findUiThemeLeakTables()
+		if _cachedThemeTables ~= nil or _themeScanAttempted then
+			return _cachedThemeTables
+		end
+		_themeScanAttempted = true
+		if type(EXEC.getupvalues) ~= "function" then
+			return nil
+		end
+
+		local fnList = nil
+		if type(EXEC.filtergc) == "function" then
+			local okF, res = pcall(EXEC.filtergc, "function", { IgnoreExecutor = true }, false)
+			if okF and type(res) == "table" then
+				fnList = res
+			end
+		elseif type(EXEC.getgc) == "function" then
+			local okG, res = pcall(EXEC.getgc, false)
+			if okG and type(res) == "table" then
+				fnList = res
+			end
+		end
+		if type(fnList) ~= "table" then
+			return nil
+		end
+
+		local isExecClosure = rawget(EXEC.env, "isexecutorclosure")
+		local seenTables = {}
+		local foundTables = {}
+		for _, fn in ipairs(fnList) do
+			if type(fn) == "function" then
+				local isExec = false
+				if type(isExecClosure) == "function" then
+					local okE, r = pcall(isExecClosure, fn)
+					if okE and r == true then isExec = true end
+				end
+				if not isExec then
+					local src = getFnSource(fn)
+					if src:find("UiThemeClient", 1, true) then
+						local okU, uvs = pcall(EXEC.getupvalues, fn)
+						if okU and type(uvs) == "table" then
+							for _, uv in pairs(uvs) do
+								if type(uv) == "table" and not seenTables[uv] then
+									local mt = getmetatable(uv)
+									if type(mt) == "table" and rawget(mt, "__mode") == "k" then
+										seenTables[uv] = true
+										table.insert(foundTables, uv)
+									end
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+
+		if #foundTables > 0 then
+			_cachedThemeTables = foundTables
+		end
+		return _cachedThemeTables
+	end
+
+	local function pruneUiThemeDeadEntries()
+		if _pruningTheme then return 0 end
+		_pruningTheme = true
+		local totalRemoved = 0
+		local okPrune = pcall(function()
+			local tables = findUiThemeLeakTables()
+			if type(tables) ~= "table" then return end
+			for _, tbl in ipairs(tables) do
+				if not HUB.Alive or EXEC.env.HuntingTogetherHub_Token ~= MY_TOKEN then break end
+				local deadKeys = {}
+				local scanned = 0
+				for k, _ in pairs(tbl) do
+					scanned = scanned + 1
+					if typeof(k) == "Instance" and k.Parent == nil then
+						table.insert(deadKeys, k)
+					end
+					if scanned % 4000 == 0 then
+						task.wait()
+						if not HUB.Alive or EXEC.env.HuntingTogetherHub_Token ~= MY_TOKEN then break end
+					end
+				end
+				for i = 1, #deadKeys do
+					tbl[deadKeys[i]] = nil
+					totalRemoved = totalRemoved + 1
+				end
+			end
+		end)
+		if okPrune and totalRemoved > 0 then
+			HUB.Stats.leakPrunedCount = (HUB.Stats.leakPrunedCount or 0) + totalRemoved
+		end
+		_pruningTheme = false
+		return totalRemoved
+	end
+
+	local function disableUiThemeOnTransientGuis()
+		if type(EXEC.getconnections) ~= "function" then return end
+		local pg = PlayerGui or LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		if not pg then return end
+		for _, guiName in ipairs(TRANSIENT_THEME_GUIS) do
+			local gui = pg:FindFirstChild(guiName)
+			if gui then
+				local okC, conns = pcall(EXEC.getconnections, gui.DescendantAdded)
+				if okC and type(conns) == "table" then
+					for _, conn in ipairs(conns) do
+						local fn = conn.Function
+						local src = getFnSource(fn)
+						if src:find("UiThemeClient", 1, true) then
+							local isEnabled = true
+							if conn.Enabled == false then isEnabled = false end
+							if isEnabled then
+								pcall(function() conn:Disable() end)
+							end
+							if not _disabledThemeConnSet[conn] then
+								_disabledThemeConnSet[conn] = true
+								table.insert(_disabledThemeConns, conn)
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+
+	local function restoreUiThemeConns()
+		for _, conn in ipairs(_disabledThemeConns) do
+			pcall(function() conn:Enable() end)
+		end
+		table.clear(_disabledThemeConns)
+		table.clear(_disabledThemeConnSet)
+	end
+
+	local function updateFpsBoostStatusLabel()
+		local lbl = HUB.UI and HUB.UI.FpsBoostStatusLabel
+		if not lbl then return end
+		if HUB.Config.fpsBoost == true then
+			local memMb = 0
+			pcall(function()
+				memMb = math.floor(StatsService:GetTotalMemoryUsageMb())
+			end)
+			local pruned = HUB.Stats.leakPrunedCount or 0
+			lbl.Text = string.format("สถานะ: เปิดใช้งาน · RAM %s MB · ล้าง Leak %s ชิ้น", formatComma(memMb), formatComma(pruned))
+		else
+			lbl.Text = "สถานะ: ปิดใช้งาน"
+		end
+	end
+
+	local function setFpsBoost(enabled)
+		local on = (enabled == true)
+		HUB.Config.fpsBoost = on
+		local pg = PlayerGui or LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		if on then
+			if _savedOptAttrs == nil then
+				_savedOptAttrs = {
+					OptFastMode = LocalPlayer:GetAttribute("OptFastMode"),
+					OptHideOthersFx = LocalPlayer:GetAttribute("OptHideOthersFx"),
+					OptShadows = LocalPlayer:GetAttribute("OptShadows"),
+				}
+			end
+			pcall(function()
+				LocalPlayer:SetAttribute("OptFastMode", true)
+				LocalPlayer:SetAttribute("OptHideOthersFx", true)
+				LocalPlayer:SetAttribute("OptShadows", false)
+			end)
+			local lootFly = pg and pg:FindFirstChild("LumiLootFly")
+			if lootFly and lootFly:IsA("ScreenGui") then
+				if _savedLootFlyEnabled == nil then
+					_savedLootFlyEnabled = lootFly.Enabled
+				end
+				lootFly.Enabled = false
+			end
+			disableUiThemeOnTransientGuis()
+			task.spawn(function()
+				pruneUiThemeDeadEntries()
+				updateFpsBoostStatusLabel()
+			end)
+		else
+			if type(_savedOptAttrs) == "table" then
+				pcall(function()
+					for attrKey, prevVal in pairs(_savedOptAttrs) do
+						LocalPlayer:SetAttribute(attrKey, prevVal)
+					end
+				end)
+				_savedOptAttrs = nil
+			end
+			if _savedLootFlyEnabled ~= nil then
+				local lootFly = pg and pg:FindFirstChild("LumiLootFly")
+				if lootFly and lootFly:IsA("ScreenGui") then
+					lootFly.Enabled = _savedLootFlyEnabled
+				end
+				_savedLootFlyEnabled = nil
+			end
+			restoreUiThemeConns()
+		end
+		updateFpsBoostStatusLabel()
+	end
+	HUB.SetFpsBoost = setFpsBoost
+
+	function HUB.RestoreFpsBoostOnUnload()
+		if _savedOptAttrs ~= nil or _savedLootFlyEnabled ~= nil or #_disabledThemeConns > 0 then
+			setFpsBoost(false)
+		end
+	end
+
+	local pgWatch = PlayerGui or LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	if pgWatch then
+		HUB:AddConnection(pgWatch.ChildAdded:Connect(function(ch)
+			if not HUB.Alive or HUB.Config.fpsBoost ~= true then return end
+			for _, gName in ipairs(TRANSIENT_THEME_GUIS) do
+				if ch.Name == gName then
+					task.defer(function()
+						if not HUB.Alive or HUB.Config.fpsBoost ~= true then return end
+						if ch.Name == "LumiLootFly" and ch:IsA("ScreenGui") then
+							if _savedLootFlyEnabled == nil then
+								_savedLootFlyEnabled = ch.Enabled
+							end
+							ch.Enabled = false
+						end
+						disableUiThemeOnTransientGuis()
+					end)
+					break
+				end
+			end
+		end))
+	end
+
+	task.spawn(function()
+		local lastPruneAt = os.clock()
+		while HUB.Alive and EXEC.env.HuntingTogetherHub_Token == MY_TOKEN do
+			task.wait(5)
+			if not HUB.Alive or EXEC.env.HuntingTogetherHub_Token ~= MY_TOKEN then break end
+			if HUB.Config.fpsBoost == true then
+				local pg = PlayerGui or LocalPlayer:FindFirstChildOfClass("PlayerGui")
+				local lootFly = pg and pg:FindFirstChild("LumiLootFly")
+				if lootFly and lootFly:IsA("ScreenGui") and lootFly.Enabled then
+					lootFly.Enabled = false
+				end
+				disableUiThemeOnTransientGuis()
+				local nowClk = os.clock()
+				if (nowClk - lastPruneAt) >= 60 then
+					lastPruneAt = nowClk
+					task.spawn(pruneUiThemeDeadEntries)
+				end
+				updateFpsBoostStatusLabel()
+			end
+		end
+	end)
+
+	if HUB.Config.fpsBoost == true then
+		task.defer(function()
+			if HUB.Alive and HUB.Config.fpsBoost == true then
+				setFpsBoost(true)
+			end
+		end)
+	else
+		updateFpsBoostStatusLabel()
+	end
 end
 
 -- ===== 10.45 Party Follow Guardian Engine (Event-Driven & User-Intent First, v9.87) =====
